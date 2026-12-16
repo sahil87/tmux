@@ -2324,6 +2324,7 @@ struct client {
 #define CLIENT_WRITE_ACK 0x4000000000ULL
 #define CLIENT_NO_DETACH_ON_DESTROY 0x8000000000ULL
 #define CLIENT_CONTROL_DISCARD 0x10000000000ULL
+#define CLIENT_CONTROL_OPTION_NOTIFY 0x20000000000ULL
 #define CLIENT_ALLREDRAWFLAGS		\
 	(CLIENT_REDRAWWINDOW|		\
 	 CLIENT_REDRAWSTATUS|		\
@@ -2825,7 +2826,16 @@ u_int	 hooks_monitor_get_fire_count(struct options_entry *);
 time_t	 hooks_monitor_get_fire_time(struct options_entry *);
 
 /* options.c */
+enum options_owner_type {
+	OPTIONS_OWNER_NONE,
+	OPTIONS_OWNER_SERVER,
+	OPTIONS_OWNER_SESSION,
+	OPTIONS_OWNER_WINDOW,
+	OPTIONS_OWNER_PANE
+};
 struct options	*options_create(struct options *);
+void		 options_set_owner(struct options *, enum options_owner_type,
+		     u_int);
 void		 options_free(struct options *);
 struct options	*options_get_parent(struct options *);
 void		 options_set_parent(struct options *, struct options *);
@@ -4091,6 +4101,7 @@ void	control_remove_sub(struct client *, const char *);
 
 /* control-notify.c */
 void	control_build_events(void);
+void	notify_option_changed(const char *, const char *, const char *);
 
 /* session.c */
 extern struct sessions sessions;

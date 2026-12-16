@@ -3156,6 +3156,8 @@ server_client_control_flags(struct client *c, const char *next)
 		return (CLIENT_CONTROL_WAITEXIT);
 	if (strcmp(next, "new-layouts") == 0)
 		return (CLIENT_CONTROL_NEWLAYOUTS);
+	if (strcmp(next, "option-notify") == 0)
+		return (CLIENT_CONTROL_OPTION_NOTIFY);
 	return (0);
 }
 
@@ -3224,6 +3226,8 @@ server_client_get_flags(struct client *c)
 		strlcat(s, "wait-exit,", sizeof s);
 	if (c->flags & CLIENT_CONTROL_NEWLAYOUTS)
 		strlcat(s, "new-layouts,", sizeof s);
+	if (c->flags & CLIENT_CONTROL_OPTION_NOTIFY)
+		strlcat(s, "option-notify,", sizeof s);
 	if (c->flags & CLIENT_CONTROL_PAUSEAFTER) {
 		xsnprintf(tmp, sizeof tmp, "pause-after=%u,",
 		    c->pause_age / 1000);

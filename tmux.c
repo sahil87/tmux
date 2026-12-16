@@ -524,6 +524,9 @@ main(int argc, char **argv)
 	global_options = options_create(NULL);
 	global_s_options = options_create(NULL);
 	global_w_options = options_create(NULL);
+	options_set_owner(global_options, OPTIONS_OWNER_SERVER, 0);
+	options_set_owner(global_s_options, OPTIONS_OWNER_SERVER, 0);
+	options_set_owner(global_w_options, OPTIONS_OWNER_SERVER, 0);
 	for (oe = options_table; oe->name != NULL; oe++) {
 		if (oe->scope & OPTIONS_TABLE_SERVER)
 			options_default(global_options, oe);

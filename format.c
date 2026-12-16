@@ -3070,6 +3070,13 @@ format_cb_version(__unused struct format_tree *ft)
 	return (xstrdup(getversion()));
 }
 
+/* Callback for hexokit_features. */
+static void *
+format_cb_hexokit_features(__unused struct format_tree *ft)
+{
+	return (xstrdup("option-notify,no-target,no-pty"));
+}
+
 /* Callback for sixel_support. */
 static void *
 format_cb_sixel_support(__unused struct format_tree *ft)
@@ -3725,6 +3732,9 @@ static const struct format_table_entry format_table[] = {
 	},
 	{ "cursor_y", FORMAT_TABLE_STRING,
 	  format_cb_cursor_y
+	},
+	{ "hexokit_features", FORMAT_TABLE_STRING,
+	  format_cb_hexokit_features
 	},
 	{ "history_added", FORMAT_TABLE_STRING,
 	  format_cb_history_added

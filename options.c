@@ -118,6 +118,8 @@ struct options_entry {
 struct options {
 	RB_HEAD(options_tree, options_entry)	 tree;
 	struct options				*parent;
+	enum options_owner_type			 owner_type;
+	u_int					 owner_id;
 };
 
 static struct options_entry	*options_add(struct options *, const char *);
@@ -231,6 +233,39 @@ options_create(struct options *parent)
 	RB_INIT(&oo->tree);
 	oo->parent = parent;
 	return (oo);
+}
+
+void
+options_set_owner(struct options *oo, enum options_owner_type type, u_int id)
+{
+	oo->owner_type = type;
+	oo->owner_id = id;
+}
+
+static void
+options_notify_changed(struct options *oo, const char *name)
+{
+	char	target[32];
+
+	switch (oo->owner_type) {
+	case OPTIONS_OWNER_SERVER:
+		notify_option_changed("server", "-", name);
+		break;
+	case OPTIONS_OWNER_SESSION:
+		xsnprintf(target, sizeof target, "$%u", oo->owner_id);
+		notify_option_changed("session", target, name);
+		break;
+	case OPTIONS_OWNER_WINDOW:
+		xsnprintf(target, sizeof target, "@%u", oo->owner_id);
+		notify_option_changed("window", target, name);
+		break;
+	case OPTIONS_OWNER_PANE:
+		xsnprintf(target, sizeof target, "%%%u", oo->owner_id);
+		notify_option_changed("pane", target, name);
+		break;
+	case OPTIONS_OWNER_NONE:
+		break;
+	}
 }
 
 void
@@ -962,6 +997,8 @@ options_set_string(struct options *oo, const char *name, int append,
 	free(o->value.string);
 	o->value.string = value;
 	o->cached = 0;
+	if (*name == '@')
+		options_notify_changed(oo, name);
 	return (o);
 }
 
@@ -1480,6 +1517,10 @@ options_remove_or_default(struct options_entry *o, const char *key,
     char **cause)
 {
 	struct options	*oo = o->owner;
+	char		*notify_name = NULL;
+
+	if (key == NULL && o->name[0] == '@')
+		notify_name = xstrdup(o->name);
 
 	if (key == NULL) {
 		if (o->tableentry != NULL &&
@@ -1489,7 +1530,13 @@ options_remove_or_default(struct options_entry *o, const char *key,
 			options_default(oo, o->tableentry);
 		else
 			options_remove(o);
-	} else if (options_array_set(o, key, NULL, 0, cause) != 0)
+	} else if (options_array_set(o, key, NULL, 0, cause) != 0) {
+		free(notify_name);
 		return (-1);
+	}
+	if (notify_name != NULL) {
+		options_notify_changed(oo, notify_name);
+		free(notify_name);
+	}
 	return (0);
 }

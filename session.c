@@ -146,6 +146,7 @@ session_create(const char *prefix, const char *name, const char *cwd,
 		} while (RB_FIND(sessions, &sessions, s) != NULL);
 	}
 	RB_INSERT(sessions, &sessions, s);
+	options_set_owner(s->options, OPTIONS_OWNER_SESSION, s->id);
 
 	log_debug("new session %s $%u", s->name, s->id);
 

@@ -444,6 +444,7 @@ window_create(u_int sx, u_int sy, u_int xpixel, u_int ypixel)
 
 	w->id = next_window_id++;
 	RB_INSERT(windows, &windows, w);
+	options_set_owner(w->options, OPTIONS_OWNER_WINDOW, w->id);
 
 	if (gettimeofday(&w->creation_time, NULL) != 0)
 		fatal("gettimeofday failed");
@@ -1447,6 +1448,7 @@ window_pane_create(struct window *w, u_int sx, u_int sy, u_int hlimit)
 
 	wp->id = next_window_pane_id++;
 	RB_INSERT(window_pane_tree, &all_window_panes, wp);
+	options_set_owner(wp->options, OPTIONS_OWNER_PANE, wp->id);
 
 	wp->fd = -1;
 

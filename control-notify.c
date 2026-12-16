@@ -30,6 +30,27 @@
 	 (~(c)->flags & CLIENT_EXIT) && \
 	 (c)->control_state != NULL)
 
+static int control_notify_ready;
+
+/* Notify opted-in control clients that a user option changed. */
+void
+notify_option_changed(const char *scope, const char *target_id,
+    const char *name)
+{
+	struct client	*c;
+
+	if (!control_notify_ready)
+		return;
+	TAILQ_FOREACH(c, &clients, entry) {
+		if (!CONTROL_SHOULD_NOTIFY_CLIENT(c))
+			continue;
+		if (~c->flags & CLIENT_CONTROL_OPTION_NOTIFY)
+			continue;
+		control_notify_write(c, "%%option-changed %s %s %s", scope,
+		    target_id, name);
+	}
+}
+
 /* Notify control clients that pane mode changed. */
 static void
 control_pane_mode_changed_cb(__unused const char *name,
@@ -378,4 +399,5 @@ control_build_events(void)
 
 	for (i = 0; i < nitems(events); i++)
 		events_add_sink(events[i].name, events[i].cb, NULL);
+	control_notify_ready = 1;
 }
