@@ -1,0 +1,316 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-linux:
+    name: Build linux-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver="$(sed -n 's/^AC_INIT(\[tmux\], \([^)]*\))/\1/p' configure.ac)"
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Build static musl tmux in Alpine container
+        run: |
+          mkdir -p dist
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v "$PWD/dist:/out" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -w /build \
+            alpine:3.21 sh -euxc '
+              apk add --no-cache \
+                build-base autoconf automake pkgconf bison \
+                libevent-dev libevent-static \
+                ncurses-dev ncurses-static \
+                utf8proc-dev file
+              cp -a /src /build/tmux-src
+              cd /build/tmux-src
+              sh autogen.sh
+              ./configure --enable-static --enable-utf8proc
+              make -j"$(nproc)"
+              strip ./tmux
+              file ./tmux | grep -q "statically linked"
+              if ldd ./tmux 2>&1 | grep -q "=>"; then
+                echo "Binary is not statically linked:" >&2
+                ldd ./tmux >&2
+                exit 1
+              fi
+              ./tests/hexokit-features.sh ./tmux
+              install -m 0755 ./tmux /out/tmux
+              chown "${HOST_UID}:${HOST_GID}" /out/tmux
+            '
+
+      - name: Verify static binary on host and package
+        run: |
+          file dist/tmux
+          ! ldd dist/tmux 2>&1 | grep -q "=>"
+          ./dist/tmux -V
+          ./tests/hexokit-features.sh ./dist/tmux
+          ARCHIVE="tmux-${{ steps.version.outputs.version }}-linux-${{ matrix.arch }}.tar.gz"
+          tar -czf "dist/${ARCHIVE}" -C dist tmux
+          ls -lh "dist/${ARCHIVE}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tmux-linux-${{ matrix.arch }}
+          path: dist/tmux-*-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  build-darwin:
+    name: Build darwin-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            clang_arch: arm64
+            host_triplet: aarch64-apple-darwin
+            runner: macos-26-intel
+          - arch: amd64
+            clang_arch: x86_64
+            host_triplet: ""
+            runner: macos-26-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver="$(sed -n 's/^AC_INIT(\[tmux\], \([^)]*\))/\1/p' configure.ac)"
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Install autotools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install autoconf automake pkg-config bison
+
+      - name: Build static dependencies (libevent, ncurses, utf8proc)
+        run: |
+          set -eux
+          NCPU="$(sysctl -n hw.ncpu)"
+          DEPS="/tmp/tmux-deps"
+          SRC="/tmp/tmux-deps-src"
+          rm -rf "$DEPS" "$SRC"
+          mkdir -p "$DEPS/include" "$DEPS/lib/pkgconfig" "$SRC"
+
+          CLANG_ARCH="${{ matrix.clang_arch }}"
+          HOST_TRIPLET="${{ matrix.host_triplet }}"
+          HOST_ARGS=""
+          if [ -n "$HOST_TRIPLET" ]; then
+            BUILD_ARCH="$(uname -m)"
+            HOST_ARGS="--host=${HOST_TRIPLET} --build=${BUILD_ARCH}-apple-darwin"
+          fi
+
+          export MACOSX_DEPLOYMENT_TARGET=12.0
+          export CC="clang -arch ${CLANG_ARCH}"
+          export CFLAGS="-O2 -arch ${CLANG_ARCH} -mmacosx-version-min=12.0"
+          export LDFLAGS="-arch ${CLANG_ARCH} -mmacosx-version-min=12.0"
+
+          # 1. libevent (static only, no openssl)
+          cd "$SRC"
+          curl -fsSL https://github.com/libevent/libevent/releases/download/release-2.1.12-stable/libevent-2.1.12-stable.tar.gz -o libevent.tar.gz
+          tar -xzf libevent.tar.gz
+          cd libevent-2.1.12-stable
+          cp "$(brew --prefix automake)"/share/automake-*/config.guess .
+          cp "$(brew --prefix automake)"/share/automake-*/config.sub .
+          # shellcheck disable=SC2086
+          ./configure $HOST_ARGS \
+            --prefix="$DEPS" \
+            --disable-shared \
+            --enable-static \
+            --disable-openssl \
+            --disable-samples \
+            --disable-libevent-regress
+          make -j"$NCPU"
+          make install
+
+          # 2. ncurses (static widec, system terminfo search paths; skip terminfo DB install)
+          cd "$SRC"
+          curl -fsSL https://ftp.gnu.org/gnu/ncurses/ncurses-6.5.tar.gz -o ncurses.tar.gz || \
+            curl -fsSL https://invisible-mirror.net/archives/ncurses/ncurses-6.5.tar.gz -o ncurses.tar.gz
+          tar -xzf ncurses.tar.gz
+          cd ncurses-6.5
+          # shellcheck disable=SC2086
+          ./configure $HOST_ARGS \
+            --with-build-cc=clang \
+            --with-build-cflags="-O2" \
+            --with-build-ldflags="" \
+            --prefix="$DEPS" \
+            --without-shared \
+            --with-normal \
+            --without-debug \
+            --without-ada \
+            --without-cxx \
+            --without-cxx-binding \
+            --without-manpages \
+            --without-progs \
+            --without-tests \
+            --disable-db-install \
+            --enable-widec \
+            --enable-pc-files \
+            --with-pkg-config-libdir="$DEPS/lib/pkgconfig" \
+            --with-default-terminfo-dir=/usr/share/terminfo \
+            --with-terminfo-dirs="/etc/terminfo:/lib/terminfo:/usr/share/terminfo:/opt/homebrew/share/terminfo:/usr/local/share/terminfo"
+          make -j"$NCPU"
+          make install
+
+          # 3. utf8proc (static archive)
+          cd "$SRC"
+          curl -fsSL https://github.com/JuliaStrings/utf8proc/archive/refs/tags/v2.10.0.tar.gz -o utf8proc.tar.gz
+          tar -xzf utf8proc.tar.gz
+          cd utf8proc-2.10.0
+          make -j"$NCPU" CC="$CC" CFLAGS="$CFLAGS" libutf8proc.a
+          cp utf8proc.h "$DEPS/include/"
+          cp libutf8proc.a "$DEPS/lib/"
+          cat > "$DEPS/lib/pkgconfig/libutf8proc.pc" <<EOF
+          prefix=$DEPS
+          exec_prefix=\${prefix}
+          libdir=\${exec_prefix}/lib
+          includedir=\${prefix}/include
+
+          Name: libutf8proc
+          Description: UTF-8 processing library
+          Version: 2.10.0
+          Libs: -L\${libdir} -lutf8proc
+          Cflags: -I\${includedir}
+          EOF
+
+          # Guarantee no dylibs exist in $DEPS/lib
+          rm -f "$DEPS"/lib/*.dylib
+
+      - name: Build, verify, sign, test, and package tmux
+        run: |
+          set -eux
+          NCPU="$(sysctl -n hw.ncpu)"
+          DEPS="/tmp/tmux-deps"
+          CLANG_ARCH="${{ matrix.clang_arch }}"
+          HOST_TRIPLET="${{ matrix.host_triplet }}"
+          HOST_ARGS=""
+          if [ -n "$HOST_TRIPLET" ]; then
+            BUILD_ARCH="$(uname -m)"
+            HOST_ARGS="--host=${HOST_TRIPLET} --build=${BUILD_ARCH}-apple-darwin"
+          fi
+
+          export MACOSX_DEPLOYMENT_TARGET=12.0
+          export CC="clang -arch ${CLANG_ARCH}"
+          export CFLAGS="-O2 -arch ${CLANG_ARCH} -mmacosx-version-min=12.0"
+          export PKG_CONFIG_LIBDIR="$DEPS/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$DEPS/lib/pkgconfig"
+          export CPPFLAGS="-I$DEPS/include -I$DEPS/include/ncursesw"
+          export LDFLAGS="-arch ${CLANG_ARCH} -mmacosx-version-min=12.0 -L$DEPS/lib"
+          export PATH="$(brew --prefix bison)/bin:$PATH"
+          export DEFAULT_TERM="tmux-256color"
+
+          sh autogen.sh
+          # shellcheck disable=SC2086
+          ./configure $HOST_ARGS --enable-utf8proc --disable-jemalloc DEFAULT_TERM=tmux-256color
+          make -j"$NCPU"
+
+          strip ./tmux
+          codesign --force --sign - ./tmux
+          codesign --verify --verbose ./tmux
+
+          file ./tmux
+          file ./tmux | grep -q "${CLANG_ARCH}"
+          otool -L ./tmux
+          BAD_LIBS="$(otool -L ./tmux | tail -n +2 | awk '{print $1}' | grep -vE '^/usr/lib/(libSystem\.B|libresolv\.[0-9]+)\.dylib$' || true)"
+          if [ -n "$BAD_LIBS" ]; then
+            echo "Unexpected non-system dynamic libraries linked:" >&2
+            echo "$BAD_LIBS" >&2
+            exit 1
+          fi
+
+          HOST_ARCH="$(uname -m)"
+          if [ "$CLANG_ARCH" = "$HOST_ARCH" ] || { [ "$CLANG_ARCH" = "x86_64" ] && arch -x86_64 /usr/bin/true 2>/dev/null; }; then
+            ./tmux -V
+            ./tests/hexokit-features.sh ./tmux
+          else
+            echo "Cross-compiled ${CLANG_ARCH} binary on ${HOST_ARCH}; skipping runtime test (architecture & static linkage verified)."
+          fi
+
+          mkdir -p dist
+          install -m 0755 ./tmux dist/tmux
+          ARCHIVE="tmux-${{ steps.version.outputs.version }}-darwin-${{ matrix.arch }}.tar.gz"
+          tar -czf "dist/${ARCHIVE}" -C dist tmux
+          ls -lh "dist/${ARCHIVE}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tmux-darwin-${{ matrix.arch }}
+          path: dist/tmux-*-darwin-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-darwin]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums.txt
+        working-directory: dist
+        run: |
+          ls -lh
+          sha256sum tmux-*.tar.gz | sort -k2 > checksums.txt
+          cat checksums.txt
+          test "$(wc -l < checksums.txt)" -eq 4
+
+      - name: Upload checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: checksums
+          path: dist/checksums.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: tmux ${{ github.ref_name }}
+          files: |
+            dist/tmux-*.tar.gz
+            dist/checksums.txt
+          generate_release_notes: true
