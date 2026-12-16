@@ -121,6 +121,8 @@ cmd_find_best_client(struct session *s)
 	TAILQ_FOREACH(c_loop, &clients, entry) {
 		if (c_loop->session == NULL)
 			continue;
+		if (c_loop->flags & CLIENT_CONTROL_NO_TARGET)
+			continue;
 		if (s != NULL && c_loop->session != s)
 			continue;
 		if (cmd_find_client_better(c_loop, c))
@@ -1284,7 +1286,8 @@ cmd_find_current_client(struct cmdq_item *item, int quiet)
 
 	if (item != NULL)
 		c = cmdq_get_client(item);
-	if (c != NULL && c->session != NULL)
+	if (c != NULL && (c->session != NULL ||
+	    ((c->flags & CLIENT_CONTROL) && (c->flags & CLIENT_ATTACHED))))
 		return (c);
 
 	found = NULL;

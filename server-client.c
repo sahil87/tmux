@@ -3158,6 +3158,8 @@ server_client_control_flags(struct client *c, const char *next)
 		return (CLIENT_CONTROL_NEWLAYOUTS);
 	if (strcmp(next, "option-notify") == 0)
 		return (CLIENT_CONTROL_OPTION_NOTIFY);
+	if (strcmp(next, "no-target") == 0)
+		return (CLIENT_CONTROL_NO_TARGET);
 	return (0);
 }
 
@@ -3193,8 +3195,11 @@ server_client_set_flags(struct client *c, const char *flags)
 			if (c->flags & CLIENT_READONLY)
 				flag &= ~CLIENT_READONLY;
 			c->flags &= ~flag;
-		} else
+		} else {
 			c->flags |= flag;
+			if (flag == CLIENT_CONTROL_NO_TARGET)
+				c->flags |= CLIENT_IGNORESIZE;
+		}
 		if (flag == CLIENT_CONTROL_NOOUTPUT)
 			control_reset_offsets(c);
 	}
@@ -3228,6 +3233,8 @@ server_client_get_flags(struct client *c)
 		strlcat(s, "new-layouts,", sizeof s);
 	if (c->flags & CLIENT_CONTROL_OPTION_NOTIFY)
 		strlcat(s, "option-notify,", sizeof s);
+	if (c->flags & CLIENT_CONTROL_NO_TARGET)
+		strlcat(s, "no-target,", sizeof s);
 	if (c->flags & CLIENT_CONTROL_PAUSEAFTER) {
 		xsnprintf(tmp, sizeof tmp, "pause-after=%u,",
 		    c->pause_age / 1000);

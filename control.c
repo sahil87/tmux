@@ -18,6 +18,7 @@
  */
 
 #include <sys/types.h>
+#include <sys/stat.h>
 
 #include <errno.h>
 #include <event.h>
@@ -623,7 +624,8 @@ control_write_output(struct client *c, struct window_pane *wp)
 	struct control_block	*cb;
 	size_t			 new_size;
 
-	if (winlink_find_by_window(&c->session->windows, wp->window) == NULL)
+	if (c->session == NULL ||
+	    winlink_find_by_window(&c->session->windows, wp->window) == NULL)
 		return;
 
 	if (c->flags & (CONTROL_IGNORE_FLAGS|CLIENT_EXIT)) {
@@ -991,7 +993,7 @@ control_start(struct client *c)
 {
 	struct control_state	*cs;
 
-	if (c->flags & CLIENT_CONTROLCONTROL) {
+	if ((c->flags & CLIENT_CONTROLCONTROL) && isatty(c->fd)) {
 		close(c->out_fd);
 		c->out_fd = -1;
 	} else
@@ -1011,7 +1013,7 @@ control_start(struct client *c)
 	if (cs->read_event == NULL)
 		fatalx("out of memory");
 
-	if (c->flags & CLIENT_CONTROLCONTROL)
+	if ((c->flags & CLIENT_CONTROLCONTROL) && c->out_fd == -1)
 		cs->write_event = cs->read_event;
 	else {
 		cs->write_event = bufferevent_new(c->out_fd, NULL,
@@ -1028,10 +1030,26 @@ control_start(struct client *c)
 	}
 }
 
+/* Return 1 if fd refers to /dev/null. */
+static int
+control_fd_is_devnull(int fd)
+{
+	struct stat	st, nullst;
+
+	if (fd < 0)
+		return (0);
+	if (fstat(fd, &st) != 0 || stat(_PATH_DEVNULL, &nullst) != 0)
+		return (0);
+	return (S_ISCHR(st.st_mode) && st.st_rdev == nullst.st_rdev);
+}
+
 /* Control client ready. */
 void
 control_ready(struct client *c)
 {
+	if ((c->flags & CLIENT_CONTROL_NO_TARGET) &&
+	    control_fd_is_devnull(c->fd))
+		return;
 	bufferevent_enable(c->control_state->read_event, EV_READ);
 }
 
@@ -1081,7 +1099,7 @@ control_stop(struct client *c)
 		free(cl);
 	}
 
-	if (~c->flags & CLIENT_CONTROLCONTROL)
+	if (cs->write_event != cs->read_event)
 		bufferevent_free(cs->write_event);
 	bufferevent_free(cs->read_event);
 

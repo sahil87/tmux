@@ -64,6 +64,42 @@ cmd_attach_session(struct cmdq_item *item, const char *tflag, int dflag,
 	uid_t			 uid;
 
 	if (RB_EMPTY(&sessions)) {
+		if (c != NULL && (c->flags & CLIENT_CONTROL) && tflag == NULL) {
+			if (fflag != NULL)
+				server_client_set_flags(c, fflag);
+			if (rflag) {
+				if (c->flags & CLIENT_READONLY) {
+					uid = proc_get_peer_uid(c->peer);
+					if (uid != getuid()) {
+						cmdq_error(item,
+						    "client is read-only");
+						return (CMD_RETURN_ERROR);
+					}
+				}
+				c->flags |= (CLIENT_READONLY|CLIENT_IGNORESIZE);
+			}
+			if (c->flags & CLIENT_CONTROL_NO_TARGET) {
+				if (server_client_check_nested(c)) {
+					cmdq_error(item,
+					    "sessions should be nested with "
+					    "care, unset $TMUX to force");
+					return (CMD_RETURN_ERROR);
+				}
+				if (~c->flags & CLIENT_ATTACHED) {
+					if (server_client_open(c, &cause) != 0) {
+						cmdq_error(item,
+						    "open terminal failed: %s",
+						    cause);
+						free(cause);
+						return (CMD_RETURN_ERROR);
+					}
+					server_client_set_key_table(c, NULL);
+					events_fire_client("client-attached", c);
+					c->flags |= CLIENT_ATTACHED;
+				}
+				return (CMD_RETURN_NORMAL);
+			}
+		}
 		cmdq_error(item, "no sessions");
 		return (CMD_RETURN_ERROR);
 	}

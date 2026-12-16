@@ -234,7 +234,7 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 {
 	struct cmd_parse_result	*pr;
 	struct msg_command	*data;
-	int			 fd, i;
+	int			 fd, i, saved_tio_valid = 0;
 	const char		*ttynam, *termname, *cwd;
 	pid_t			 ppid;
 	enum msgtype		 msg;
@@ -340,12 +340,13 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 	environ_free(global_environ);
 
 	/* Set up control mode. */
-	if (client_flags & CLIENT_CONTROLCONTROL) {
+	if ((client_flags & CLIENT_CONTROLCONTROL) && isatty(STDIN_FILENO)) {
 		if (tcgetattr(STDIN_FILENO, &saved_tio) != 0) {
 			fprintf(stderr, "tcgetattr failed: %s\n",
 			    strerror(errno));
 			return (1);
 		}
+		saved_tio_valid = 1;
 		cfmakeraw(&tio);
 		tio.c_iflag = ICRNL|IXANY;
 		tio.c_oflag = OPOST|ONLCR;
@@ -401,7 +402,7 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 
 	/* Run command if user requested exec, instead of exiting. */
 	if (client_exittype == MSG_EXEC) {
-		if (client_flags & CLIENT_CONTROLCONTROL)
+		if ((client_flags & CLIENT_CONTROLCONTROL) && saved_tio_valid)
 			tcsetattr(STDOUT_FILENO, TCSAFLUSH, &saved_tio);
 		client_exec(client_execshell, client_execcmd);
 	}
@@ -425,7 +426,8 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 		if (client_flags & CLIENT_CONTROLCONTROL) {
 			printf("\033\\");
 			fflush(stdout);
-			tcsetattr(STDOUT_FILENO, TCSAFLUSH, &saved_tio);
+			if (saved_tio_valid)
+				tcsetattr(STDOUT_FILENO, TCSAFLUSH, &saved_tio);
 		}
 	} else if (client_exitreason != CLIENT_EXIT_NONE)
 		fprintf(stderr, "%s\n", client_exit_message());

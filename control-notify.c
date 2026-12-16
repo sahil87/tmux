@@ -110,12 +110,21 @@ control_window_layout_changed_cb(__unused const char *name,
 		return;
 
 	TAILQ_FOREACH(c, &clients, entry) {
-		if (!CONTROL_SHOULD_NOTIFY_CLIENT(c) || c->session == NULL)
+		if (!CONTROL_SHOULD_NOTIFY_CLIENT(c))
 			continue;
-		s = c->session;
-		wl = winlink_find_by_window_id(&s->windows, w->id);
-		if (wl == NULL)
-			continue;
+		if (c->session == NULL) {
+			if (~c->flags & CLIENT_CONTROL_NO_TARGET)
+				continue;
+			wl = TAILQ_FIRST(&w->winlinks);
+			if (wl == NULL)
+				continue;
+			s = wl->session;
+		} else {
+			s = c->session;
+			wl = winlink_find_by_window_id(&s->windows, w->id);
+			if (wl == NULL)
+				continue;
+		}
 
 		ft = format_create(c, NULL, FORMAT_NONE, 0);
 		format_defaults(ft, c, s, wl, NULL);
@@ -158,8 +167,15 @@ control_window_unlinked_cb(__unused const char *name, struct event_payload *ep,
 	if (w == NULL)
 		return;
 	TAILQ_FOREACH(c, &clients, entry) {
-		if (!CONTROL_SHOULD_NOTIFY_CLIENT(c) || c->session == NULL)
+		if (!CONTROL_SHOULD_NOTIFY_CLIENT(c))
 			continue;
+		if (c->session == NULL) {
+			if (c->flags & CLIENT_CONTROL_NO_TARGET) {
+				control_notify_write(c,
+				    "%%unlinked-window-close @%u", w->id);
+			}
+			continue;
+		}
 		cs = c->session;
 
 		if (winlink_find_by_window_id(&cs->windows, w->id) != NULL)
@@ -183,8 +199,15 @@ control_window_linked_cb(__unused const char *name, struct event_payload *ep,
 	if (w == NULL)
 		return;
 	TAILQ_FOREACH(c, &clients, entry) {
-		if (!CONTROL_SHOULD_NOTIFY_CLIENT(c) || c->session == NULL)
+		if (!CONTROL_SHOULD_NOTIFY_CLIENT(c))
 			continue;
+		if (c->session == NULL) {
+			if (c->flags & CLIENT_CONTROL_NO_TARGET) {
+				control_notify_write(c,
+				    "%%unlinked-window-add @%u", w->id);
+			}
+			continue;
+		}
 		cs = c->session;
 
 		if (winlink_find_by_window_id(&cs->windows, w->id) != NULL)
@@ -208,8 +231,16 @@ control_window_renamed_cb(__unused const char *name, struct event_payload *ep,
 	if (w == NULL)
 		return;
 	TAILQ_FOREACH(c, &clients, entry) {
-		if (!CONTROL_SHOULD_NOTIFY_CLIENT(c) || c->session == NULL)
+		if (!CONTROL_SHOULD_NOTIFY_CLIENT(c))
 			continue;
+		if (c->session == NULL) {
+			if (c->flags & CLIENT_CONTROL_NO_TARGET) {
+				control_notify_write(c,
+				    "%%unlinked-window-renamed @%u %s", w->id,
+				    w->name);
+			}
+			continue;
+		}
 		cs = c->session;
 
 		if (winlink_find_by_window_id(&cs->windows, w->id) != NULL) {
@@ -236,8 +267,16 @@ control_client_session_changed_cb(__unused const char *name,
 	s = cc->session;
 
 	TAILQ_FOREACH(c, &clients, entry) {
-		if (!CONTROL_SHOULD_NOTIFY_CLIENT(c) || c->session == NULL)
+		if (!CONTROL_SHOULD_NOTIFY_CLIENT(c))
 			continue;
+		if (c->session == NULL) {
+			if (c->flags & CLIENT_CONTROL_NO_TARGET) {
+				control_notify_write(c,
+				    "%%client-session-changed %s $%u %s",
+				    cc->name, s->id, s->name);
+			}
+			continue;
+		}
 
 		if (cc == c) {
 			control_notify_write(c, "%%session-changed $%u %s",

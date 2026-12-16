@@ -520,7 +520,9 @@ server_destroy_session(struct session *s)
 		c->session = NULL;
 		c->last_session = NULL;
 		server_client_set_session(c, use_s);
-		if (use_s == NULL)
+		if (use_s == NULL &&
+		    !((c->flags & CLIENT_CONTROL_NO_TARGET) &&
+		    !options_get_number(global_options, "exit-empty")))
 			c->flags |= CLIENT_EXIT;
 	}
 	recalculate_sizes();

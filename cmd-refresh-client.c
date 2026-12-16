@@ -202,7 +202,7 @@ cmd_refresh_client_exec(struct cmd *self, struct cmdq_item *item)
 
 		if (args_has(args, 'c'))
 			tc->pan_window = NULL;
-		else {
+		else if (tc->session != NULL && tc->session->curw != NULL) {
 			w = tc->session->curw->window;
 			if (tc->pan_window != w) {
 				tc->pan_window = w;
