@@ -310,6 +310,8 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           name: tmux ${{ github.ref_name }}
+          prerelease: true
+          make_latest: false
           files: |
             dist/tmux-*.tar.gz
             dist/checksums.txt
