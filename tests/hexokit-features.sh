@@ -85,7 +85,7 @@ TMUX_TTY() {
 # 1. Version stamp and #{hexokit_features}.
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 EXPECTED_VER=$(sed -n 's/^AC_INIT(\[tmux\], \([^)]*\))/\1/p' "$SCRIPT_DIR/../configure.ac" 2>/dev/null || true)
-[ -n "$EXPECTED_VER" ] || EXPECTED_VER="3.8a-hk2"
+[ -n "$EXPECTED_VER" ] || EXPECTED_VER="3.8a-hk3"
 ver=$("$TMUX_BIN" -V)
 [ "$ver" = "tmux $EXPECTED_VER" ] || fail "expected 'tmux $EXPECTED_VER', got '$ver'"
 pass "tmux -V reports '$ver'"
