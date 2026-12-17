@@ -1,17 +1,19 @@
 #!/bin/sh
 # End-to-end verification of sahil87/tmux hexokit custom features:
-#   1. Version stamp (3.8a-hk1) and #{hexokit_features}
+#   1. Version stamp and #{hexokit_features}
 #   2. %option-changed across pane/window/session/server on set & unset
 #   3. Stock control client without option-notify receives 0 %option-changed lines
 #   4. no-target implies ignore-size and does not break send-keys (read-only or writable)
 #   5. no-pty control mode over plain stdin/stdout pipes and < /dev/null listener
 #   6. Zero-session attach with -f no-target (no anchor session needed)
+#   7. Ordinary terminal attach using only the system terminfo database
 
 set -eu
 
 TMUX_BIN="${1:-${TMUX_BIN:-./tmux}}"
 SOCK="hk-test-$$"
 SOCK_ZERO="hk-zero-$$"
+SOCK_TTY="hk-tty-$$"
 TMPDIR_TEST=$(mktemp -d "${TMPDIR:-/tmp}/tmux-hk-test.XXXXXX")
 PIDS=""
 
@@ -21,6 +23,7 @@ cleanup() {
 	done
 	"$TMUX_BIN" -L "$SOCK" -f /dev/null kill-server 2>/dev/null || true
 	"$TMUX_BIN" -L "$SOCK_ZERO" -f /dev/null kill-server 2>/dev/null || true
+	"$TMUX_BIN" -L "$SOCK_TTY" -f /dev/null kill-server 2>/dev/null || true
 	rm -rf "$TMPDIR_TEST"
 }
 trap cleanup EXIT INT TERM
@@ -73,6 +76,10 @@ TMUX_CMD() {
 
 TMUX_ZERO() {
 	"$TMUX_BIN" -L "$SOCK_ZERO" -f /dev/null "$@"
+}
+
+TMUX_TTY() {
+	"$TMUX_BIN" -L "$SOCK_TTY" -f /dev/null "$@"
 }
 
 # 1. Version stamp and #{hexokit_features}.
@@ -244,5 +251,29 @@ TMUX_ZERO set-option -s @rk_after_empty still_here
 wait_for_grep "%option-changed server - @rk_after_empty" "$ZERO_OUT" || \
 	{ cat "$ZERO_OUT" >&2; fail "zero-session client missed server option after last session closed"; }
 pass "zero-session -f no-target control attach survives empty server lifecycle"
+
+# 7. Ordinary terminal attach. Control clients never open terminfo, so only this
+# catches a build that cannot read the system database. A pane supplies the
+# terminal because script(1) takes different arguments on each platform. HOME
+# and TERMINFO* are cleared so a personal database cannot hide the failure. Only
+# non-control clients count: a running HexoKit attaches control clients to every
+# server it finds.
+TMUX_TTY new-session -d -s inner -x 80 -y 24 'exec sleep 60'
+TMUX_CMD set-option -g remain-on-exit on
+TTY_PANE=$(TMUX_CMD new-window -d -P -F '#{pane_id}' -t main: \
+	env -u TMUX -u TERMINFO -u TERMINFO_DIRS \
+	HOME="$TMPDIR_TEST" TERM=xterm-256color \
+	"$TMUX_BIN" -L "$SOCK_TTY" -f /dev/null attach-session -t inner)
+attempts=0
+until TMUX_TTY list-clients -F '#{client_control_mode} #{client_termname}' | \
+	grep -Fxq '0 xterm-256color'; do
+	if [ "$attempts" -ge 50 ]; then
+		TMUX_CMD capture-pane -p -S - -t "$TTY_PANE" | sed '/^$/d' >&2
+		fail "terminal client did not attach with TERM=xterm-256color"
+	fi
+	sleep 0.1
+	attempts=$((attempts + 1))
+done
+pass "terminal client attaches using the system terminfo database"
 
 printf 'ALL HEXOKIT FEATURE TESTS PASSED\n'

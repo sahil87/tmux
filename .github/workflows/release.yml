@@ -168,6 +168,10 @@ jobs:
             curl -fsSL https://invisible-mirror.net/archives/ncurses/ncurses-6.5.tar.gz -o ncurses.tar.gz
           tar -xzf ncurses.tar.gz
           cd ncurses-6.5
+          # --disable-mixed-case: macOS stores terminfo entries in hex-named
+          # directories (78/xterm-256color, not x/xterm-256color). ncurses
+          # detects this natively but guesses wrong when cross-compiling, and
+          # the binary then cannot attach to any terminal.
           # shellcheck disable=SC2086
           ./configure $HOST_ARGS \
             --with-build-cc=clang \
@@ -184,6 +188,7 @@ jobs:
             --without-progs \
             --without-tests \
             --disable-db-install \
+            --disable-mixed-case \
             --enable-widec \
             --enable-pc-files \
             --with-pkg-config-libdir="$DEPS/lib/pkgconfig" \
@@ -258,12 +263,18 @@ jobs:
             exit 1
           fi
 
+          # Checked statically because the cross-compiled binary cannot run here.
+          if ! strings -a ./tmux | grep -F '%s/%02x/%s' >/dev/null; then
+            echo "ncurses does not use the macOS hex terminfo layout (78/xterm-256color)" >&2
+            exit 1
+          fi
+
           HOST_ARCH="$(uname -m)"
           if [ "$CLANG_ARCH" = "$HOST_ARCH" ] || { [ "$CLANG_ARCH" = "x86_64" ] && arch -x86_64 /usr/bin/true 2>/dev/null; }; then
             ./tmux -V
             ./tests/hexokit-features.sh ./tmux
           else
-            echo "Cross-compiled ${CLANG_ARCH} binary on ${HOST_ARCH}; skipping runtime test (architecture & static linkage verified)."
+            echo "Cross-compiled ${CLANG_ARCH} binary on ${HOST_ARCH}; skipping runtime test (architecture, static linkage & terminfo layout verified)."
           fi
 
           mkdir -p dist
