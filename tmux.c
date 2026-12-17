@@ -48,6 +48,9 @@ static char		*make_label(const char *, char **);
 
 static int		 areshell(const char *);
 static const char	*getshell(void);
+static int		 cli_has_kill_server(int, char **);
+
+extern const struct cmd_entry cmd_kill_server_entry;
 
 #ifdef ASAN
 __attribute__((used)) const char *__asan_default_options(void);
@@ -389,6 +392,70 @@ getversion(void)
 	return (TMUX_VERSION);
 }
 
+static int
+cli_has_kill_server(int argc, char **argv)
+{
+	struct args_value	*values;
+	struct cmd_parse_result	*pr;
+	struct cmd		*cmd;
+	int			 i, found = 0, start = 1, end;
+	char			*copy, *cause;
+	size_t			 size;
+
+	if (argc <= 0)
+		return (0);
+
+	values = args_from_vector(argc, argv);
+	pr = cmd_parse_from_arguments(values, argc, NULL);
+	if (pr->status == CMD_PARSE_SUCCESS) {
+		for (cmd = cmd_list_first(pr->cmdlist); cmd != NULL;
+		    cmd = cmd_list_next(cmd)) {
+			if (cmd_get_entry(cmd) == &cmd_kill_server_entry) {
+				found = 1;
+				break;
+			}
+		}
+		cmd_list_free(pr->cmdlist);
+	} else {
+		free(pr->error);
+
+		/*
+		 * Fall back to checking the first token of each ';'-separated
+		 * segment in case an earlier command is a server-side alias
+		 * unknown to the client's default options.
+		 */
+		for (i = 0; i < argc; i++) {
+			copy = xstrdup(argv[i]);
+			size = strlen(copy);
+			end = 0;
+			if (size != 0 && copy[size - 1] == ';') {
+				copy[--size] = '\0';
+				if (size > 0 && copy[size - 1] == '\\')
+					copy[size - 1] = ';';
+				else
+					end = 1;
+			}
+			if (start && (!end || size != 0)) {
+				cause = NULL;
+				if (cmd_find(copy, &cause) ==
+				    &cmd_kill_server_entry)
+					found = 1;
+				free(cause);
+				start = 0;
+			}
+			free(copy);
+			if (found)
+				break;
+			if (end)
+				start = 1;
+		}
+	}
+	args_free_values(values, argc);
+	free(values);
+
+	return (found);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -396,6 +463,7 @@ main(int argc, char **argv)
 	char					*cause, **var;
 	const char				*s, *cwd;
 	int					 opt, keys, feat = 0, fflag = 0;
+	int					 guard_off;
 	uint64_t				 flags = 0;
 	const struct options_table_entry	*oe;
 	u_int					 i;
@@ -414,6 +482,15 @@ main(int argc, char **argv)
 
 	if (**argv == '-')
 		flags = CLIENT_LOGIN;
+
+	/*
+	 * Read and immediately scrub RK_TMUX_GUARD before global_environ is
+	 * populated so a per-invocation bypass never leaks into a newly
+	 * started server's global environment.
+	 */
+	s = getenv("RK_TMUX_GUARD");
+	guard_off = (s != NULL && strcmp(s, "off") == 0);
+	unsetenv("RK_TMUX_GUARD");
 
 	global_environ = environ_create();
 	for (var = environ; *var != NULL; var++)
@@ -554,6 +631,23 @@ main(int argc, char **argv)
 			keys = MODEKEY_EMACS;
 		options_set_number(global_s_options, "status-keys", keys);
 		options_set_number(global_w_options, "mode-keys", keys);
+	}
+
+	/*
+	 * Refuse bare CLI kill-server (no explicit -L or -S) unless bypassed
+	 * via RK_TMUX_GUARD=off. Checked before $TMUX fallback so invocations
+	 * inside a tmux pane cannot accidentally kill the enclosing server.
+	 */
+	if (label == NULL && path == NULL && !guard_off &&
+	    cli_has_kill_server(argc, argv)) {
+		fprintf(stderr,
+		    "tmux: BLOCKED: kill-server without an explicit -L/-S "
+		    "socket (TMUX_TMPDIR is ignored when $TMUX is set).\n"
+		    "Re-run with an explicit socket:  tmux -L <name> "
+		    "kill-server\n"
+		    "Or bypass once:                  RK_TMUX_GUARD=off tmux "
+		    "kill-server\n");
+		exit(1);
 	}
 
 	/*

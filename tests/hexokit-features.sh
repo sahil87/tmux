@@ -7,6 +7,7 @@
 #   5. no-pty control mode over plain stdin/stdout pipes and < /dev/null listener
 #   6. Zero-session attach with -f no-target (no anchor session needed)
 #   7. Ordinary terminal attach using only the system terminfo database
+#   8. Native CLI bare-kill-server guard and RK_TMUX_GUARD scrubbing
 
 set -eu
 
@@ -14,7 +15,11 @@ TMUX_BIN="${1:-${TMUX_BIN:-./tmux}}"
 SOCK="hk-test-$$"
 SOCK_ZERO="hk-zero-$$"
 SOCK_TTY="hk-tty-$$"
+SOCK_GUARD_L="hk-guard-l-$$"
+SOCK_GUARD_ENV="hk-guard-env-$$"
 TMPDIR_TEST=$(mktemp -d "${TMPDIR:-/tmp}/tmux-hk-test.XXXXXX")
+GUARD_TMPDIR="$TMPDIR_TEST/guard-tmpdir"
+GUARD_SOCK_S="$TMPDIR_TEST/guard-s.sock"
 PIDS=""
 
 cleanup() {
@@ -24,6 +29,10 @@ cleanup() {
 	"$TMUX_BIN" -L "$SOCK" -f /dev/null kill-server 2>/dev/null || true
 	"$TMUX_BIN" -L "$SOCK_ZERO" -f /dev/null kill-server 2>/dev/null || true
 	"$TMUX_BIN" -L "$SOCK_TTY" -f /dev/null kill-server 2>/dev/null || true
+	"$TMUX_BIN" -L "$SOCK_GUARD_L" -f /dev/null kill-server 2>/dev/null || true
+	"$TMUX_BIN" -L "$SOCK_GUARD_ENV" -f /dev/null kill-server 2>/dev/null || true
+	"$TMUX_BIN" -S "$GUARD_SOCK_S" -f /dev/null kill-server 2>/dev/null || true
+	TMUX_TMPDIR="$GUARD_TMPDIR" "$TMUX_BIN" -L default -f /dev/null kill-server 2>/dev/null || true
 	rm -rf "$TMPDIR_TEST"
 }
 trap cleanup EXIT INT TERM
@@ -67,8 +76,8 @@ wait_for_count() {
 	return 1
 }
 
-# Scrub inherited TMUX env so tests never touch caller's server.
-unset TMUX TMUX_PANE
+# Scrub inherited TMUX and RK_TMUX_GUARD env so tests never touch caller's server.
+unset TMUX TMUX_PANE RK_TMUX_GUARD
 
 TMUX_CMD() {
 	"$TMUX_BIN" -L "$SOCK" -f /dev/null "$@"
@@ -275,5 +284,111 @@ until TMUX_TTY list-clients -F '#{client_control_mode} #{client_termname}' | \
 	attempts=$((attempts + 1))
 done
 pass "terminal client attaches using the system terminfo database"
+
+# 8. Native CLI bare-kill-server guard and RK_TMUX_GUARD scrubbing.
+mkdir -p "$GUARD_TMPDIR"
+TMUX_TMPDIR="$GUARD_TMPDIR" "$TMUX_BIN" -f /dev/null new-session -d -s guardtest 'exec sleep 60'
+GUARD_SOCK_PATH=$(TMUX_TMPDIR="$GUARD_TMPDIR" "$TMUX_BIN" -L default -f /dev/null display-message -p '#{socket_path}')
+GUARD_ERR="$TMPDIR_TEST/guard.err"
+
+expect_guard_blocked() {
+	desc="$1"
+	shift
+	rc=0
+	"$@" > /dev/null 2> "$GUARD_ERR" || rc=$?
+	[ "$rc" -eq 1 ] || \
+		{ cat "$GUARD_ERR" >&2; fail "$desc: expected exit 1, got $rc"; }
+	grep -Fq "tmux: BLOCKED: kill-server without an explicit -L/-S socket (TMUX_TMPDIR is ignored when \$TMUX is set)." "$GUARD_ERR" || \
+		{ cat "$GUARD_ERR" >&2; fail "$desc: missing expected BLOCKED message"; }
+	grep -Fq "Re-run with an explicit socket:  tmux -L <name> kill-server" "$GUARD_ERR" || \
+		{ cat "$GUARD_ERR" >&2; fail "$desc: missing explicit socket hint"; }
+	grep -Fq "Or bypass once:                  RK_TMUX_GUARD=off tmux kill-server" "$GUARD_ERR" || \
+		{ cat "$GUARD_ERR" >&2; fail "$desc: missing bypass hint"; }
+	TMUX_TMPDIR="$GUARD_TMPDIR" "$TMUX_BIN" -L default -f /dev/null has-session -t guardtest || \
+		fail "$desc: guarded server was killed despite block"
+}
+
+# 8a. Bare kill-server blocked (both outside and inside $TMUX, and after flags/--).
+expect_guard_blocked "bare kill-server" \
+	env TMUX_TMPDIR="$GUARD_TMPDIR" "$TMUX_BIN" -f /dev/null kill-server
+expect_guard_blocked "bare kill-server after --" \
+	env TMUX_TMPDIR="$GUARD_TMPDIR" "$TMUX_BIN" -f /dev/null -- kill-server
+expect_guard_blocked "bare kill-server with \$TMUX set" \
+	env TMUX="$GUARD_SOCK_PATH,1,0" TMUX_TMPDIR="$TMPDIR_TEST/other" "$TMUX_BIN" -f /dev/null kill-server
+
+# 8b. Unambiguous prefix kill-ser blocked.
+expect_guard_blocked "prefix kill-ser" \
+	env TMUX_TMPDIR="$GUARD_TMPDIR" "$TMUX_BIN" -f /dev/null kill-ser
+
+# 8c. Chained commands containing kill-server blocked.
+expect_guard_blocked "chained display ; kill-server" \
+	env TMUX_TMPDIR="$GUARD_TMPDIR" "$TMUX_BIN" -f /dev/null display \; kill-server
+expect_guard_blocked "chained display-message ; kill-server" \
+	env TMUX_TMPDIR="$GUARD_TMPDIR" "$TMUX_BIN" -f /dev/null display-message -p hi \; kill-server
+expect_guard_blocked "chained unknown alias ; kill-server" \
+	env TMUX_TMPDIR="$GUARD_TMPDIR" "$TMUX_BIN" -f /dev/null nonexistent-alias \; kill-server
+
+# 8d. Non-'off' RK_TMUX_GUARD values do not bypass the guard.
+expect_guard_blocked "RK_TMUX_GUARD=1 still blocks" \
+	env TMUX_TMPDIR="$GUARD_TMPDIR" RK_TMUX_GUARD=1 "$TMUX_BIN" -f /dev/null kill-server
+expect_guard_blocked "RK_TMUX_GUARD=OFF still blocks" \
+	env TMUX_TMPDIR="$GUARD_TMPDIR" RK_TMUX_GUARD=OFF "$TMUX_BIN" -f /dev/null kill-server
+pass "bare, prefix, and chained kill-server invocations are blocked"
+
+# 8e. send-keys with literal 'kill-server' argument is allowed without -L/-S.
+TMUX_TMPDIR="$GUARD_TMPDIR" "$TMUX_BIN" -f /dev/null send-keys -t guardtest "kill-server" || \
+	fail "send-keys \"kill-server\" without -L/-S was unexpectedly blocked"
+TMUX_TMPDIR="$GUARD_TMPDIR" "$TMUX_BIN" -L default -f /dev/null has-session -t guardtest || \
+	fail "server missing after send-keys \"kill-server\""
+pass "send-keys \"kill-server\" is allowed without -L/-S"
+
+# 8f. RK_TMUX_GUARD=off allows bare kill-server on isolated TMUX_TMPDIR server.
+TMUX_TMPDIR="$GUARD_TMPDIR" RK_TMUX_GUARD=off "$TMUX_BIN" -f /dev/null kill-server || \
+	fail "RK_TMUX_GUARD=off tmux kill-server failed"
+attempts=0
+while TMUX_TMPDIR="$GUARD_TMPDIR" "$TMUX_BIN" -L default -f /dev/null has-session -t guardtest 2>/dev/null; do
+	[ "$attempts" -lt 50 ] || fail "isolated server still running after RK_TMUX_GUARD=off kill-server"
+	sleep 0.1
+	attempts=$((attempts + 1))
+done
+pass "RK_TMUX_GUARD=off allows bare kill-server"
+
+# 8g. Explicit -L <sock> kill-server is allowed.
+"$TMUX_BIN" -L "$SOCK_GUARD_L" -f /dev/null new-session -d -s ltest 'exec sleep 60'
+"$TMUX_BIN" -L "$SOCK_GUARD_L" -f /dev/null kill-server || \
+	fail "tmux -L <sock> kill-server failed"
+attempts=0
+while "$TMUX_BIN" -L "$SOCK_GUARD_L" -f /dev/null has-session -t ltest 2>/dev/null; do
+	[ "$attempts" -lt 50 ] || fail "-L server still running after kill-server"
+	sleep 0.1
+	attempts=$((attempts + 1))
+done
+pass "tmux -L <sock> kill-server is allowed"
+
+# 8h. Explicit -S <path> kill-server is allowed.
+"$TMUX_BIN" -S "$GUARD_SOCK_S" -f /dev/null new-session -d -s stest 'exec sleep 60'
+"$TMUX_BIN" -S "$GUARD_SOCK_S" -f /dev/null kill-server || \
+	fail "tmux -S <path> kill-server failed"
+attempts=0
+while "$TMUX_BIN" -S "$GUARD_SOCK_S" -f /dev/null has-session -t stest 2>/dev/null; do
+	[ "$attempts" -lt 50 ] || fail "-S server still running after kill-server"
+	sleep 0.1
+	attempts=$((attempts + 1))
+done
+pass "tmux -S <path> kill-server is allowed"
+
+# 8i. RK_TMUX_GUARD=off on server startup must NOT leak into server global or pane environment.
+GUARD_ENV_FILE="$TMPDIR_TEST/guard-env.out"
+RK_TMUX_GUARD=off "$TMUX_BIN" -L "$SOCK_GUARD_ENV" -f /dev/null new-session -d -s envtest \
+	"printf '%s\n' \"\${RK_TMUX_GUARD-UNSET}\" > '$GUARD_ENV_FILE'; exec sleep 60"
+env_out=$("$TMUX_BIN" -L "$SOCK_GUARD_ENV" -f /dev/null show-environment -g)
+if printf '%s\n' "$env_out" | grep -q '^RK_TMUX_GUARD='; then
+	printf '%s\n' "$env_out" >&2
+	fail "RK_TMUX_GUARD leaked into server show-environment -g"
+fi
+wait_for_grep "UNSET" "$GUARD_ENV_FILE" || \
+	{ cat "$GUARD_ENV_FILE" >&2 2>/dev/null || true; fail "RK_TMUX_GUARD leaked into pane environment"; }
+"$TMUX_BIN" -L "$SOCK_GUARD_ENV" -f /dev/null kill-server
+pass "RK_TMUX_GUARD is scrubbed before server start and absent from show-environment -g"
 
 printf 'ALL HEXOKIT FEATURE TESTS PASSED\n'
