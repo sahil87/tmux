@@ -18,8 +18,10 @@ SOCK_TTY="hk-tty-$$"
 SOCK_GUARD_L="hk-guard-l-$$"
 SOCK_GUARD_ENV="hk-guard-env-$$"
 TMPDIR_TEST=$(mktemp -d "${TMPDIR:-/tmp}/tmux-hk-test.XXXXXX")
-GUARD_TMPDIR="$TMPDIR_TEST/guard-tmpdir"
-GUARD_SOCK_S="$TMPDIR_TEST/guard-s.sock"
+# Keep Unix socket paths under /tmp to stay well below macOS's 104-byte sun_path limit
+# (macOS $TMPDIR is /private/var/folders/... which is already ~58 bytes).
+GUARD_TMPDIR=$(mktemp -d "/tmp/tmux-hk-g.XXXXXX")
+GUARD_SOCK_S="$GUARD_TMPDIR/s.sock"
 PIDS=""
 
 cleanup() {
@@ -33,7 +35,7 @@ cleanup() {
 	"$TMUX_BIN" -L "$SOCK_GUARD_ENV" -f /dev/null kill-server 2>/dev/null || true
 	"$TMUX_BIN" -S "$GUARD_SOCK_S" -f /dev/null kill-server 2>/dev/null || true
 	TMUX_TMPDIR="$GUARD_TMPDIR" "$TMUX_BIN" -L default -f /dev/null kill-server 2>/dev/null || true
-	rm -rf "$TMPDIR_TEST"
+	rm -rf "$TMPDIR_TEST" "$GUARD_TMPDIR"
 }
 trap cleanup EXIT INT TERM
 
@@ -286,7 +288,6 @@ done
 pass "terminal client attaches using the system terminfo database"
 
 # 8. Native CLI bare-kill-server guard and RK_TMUX_GUARD scrubbing.
-mkdir -p "$GUARD_TMPDIR"
 TMUX_TMPDIR="$GUARD_TMPDIR" "$TMUX_BIN" -f /dev/null new-session -d -s guardtest 'exec sleep 60'
 GUARD_SOCK_PATH=$(TMUX_TMPDIR="$GUARD_TMPDIR" "$TMUX_BIN" -L default -f /dev/null display-message -p '#{socket_path}')
 GUARD_ERR="$TMPDIR_TEST/guard.err"
