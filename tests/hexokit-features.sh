@@ -76,8 +76,11 @@ TMUX_ZERO() {
 }
 
 # 1. Version stamp and #{hexokit_features}.
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+EXPECTED_VER=$(sed -n 's/^AC_INIT(\[tmux\], \([^)]*\))/\1/p' "$SCRIPT_DIR/../configure.ac" 2>/dev/null || true)
+[ -n "$EXPECTED_VER" ] || EXPECTED_VER="3.8a-hk2"
 ver=$("$TMUX_BIN" -V)
-[ "$ver" = "tmux 3.8a-hk1" ] || fail "expected 'tmux 3.8a-hk1', got '$ver'"
+[ "$ver" = "tmux $EXPECTED_VER" ] || fail "expected 'tmux $EXPECTED_VER', got '$ver'"
 pass "tmux -V reports '$ver'"
 
 TMUX_CMD new-session -d -s main -x 80 -y 24 'exec sleep 60'
