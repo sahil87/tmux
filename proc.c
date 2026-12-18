@@ -166,12 +166,13 @@ int
 proc_send(struct tmuxpeer *peer, enum msgtype type, int fd, const void *buf,
     size_t len)
 {
-	struct imsgbuf	*ibuf = &peer->ibuf;
+	struct imsgbuf	*ibuf;
 	void		*vp = (void *)buf;
 	int		 retval;
 
-	if (peer->flags & PEER_BAD)
+	if (peer == NULL || (peer->flags & PEER_BAD))
 		return (-1);
+	ibuf = &peer->ibuf;
 	log_debug("sending message %d to peer %p (%zu bytes)", type, peer, len);
 
 	retval = imsg_compose(ibuf, type, PROTOCOL_VERSION, -1, fd, vp, len);
@@ -343,6 +344,8 @@ proc_add_peer(struct tmuxproc *tp, int fd,
 void
 proc_remove_peer(struct tmuxpeer *peer)
 {
+	if (peer == NULL)
+		return;
 	TAILQ_REMOVE(&peer->parent->peers, peer, entry);
 	log_debug("remove peer %p", peer);
 
@@ -398,11 +401,15 @@ proc_fork_and_daemon(int *fd)
 uid_t
 proc_get_peer_uid(struct tmuxpeer *peer)
 {
+	if (peer == NULL)
+		return (getuid());
 	return (peer->uid);
 }
 
 gid_t
 proc_get_peer_gid(struct tmuxpeer *peer)
 {
+	if (peer == NULL)
+		return (getgid());
 	return (peer->gid);
 }

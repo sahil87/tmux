@@ -121,9 +121,7 @@ server_redraw_window(struct window *w)
 	struct client	*c;
 
 	TAILQ_FOREACH(c, &clients, entry) {
-		if (c->session != NULL &&
-		    c->session->curw != NULL &&
-		    c->session->curw->window == w)
+		if (server_client_window(c) == w)
 			server_redraw_client(c);
 	}
 }
@@ -134,9 +132,7 @@ server_redraw_window_menu(struct window *w)
 	struct client	*c;
 
 	TAILQ_FOREACH(c, &clients, entry) {
-		if (c->session != NULL &&
-		    c->session->curw != NULL &&
-		    c->session->curw->window == w)
+		if (server_client_window(c) == w)
 			c->flags |= CLIENT_REDRAWMENU;
 	}
 }
@@ -147,9 +143,7 @@ server_redraw_window_borders(struct window *w)
 	struct client	*c;
 
 	TAILQ_FOREACH(c, &clients, entry) {
-		if (c->session != NULL &&
-		    c->session->curw != NULL &&
-		    c->session->curw->window == w)
+		if (server_client_window(c) == w)
 			c->flags |= CLIENT_REDRAWBORDERS;
 	}
 }
@@ -198,7 +192,7 @@ server_lock_client(struct client *c)
 {
 	const char	*cmd;
 
-	if (c->flags & CLIENT_CONTROL)
+	if (c->flags & (CLIENT_CONTROL|CLIENT_STREAM_MUX|CLIENT_STREAM_MUX_HOST))
 		return;
 
 	if (c->flags & CLIENT_SUSPENDED)
@@ -242,6 +236,7 @@ server_kill_window(struct window *w, int renumber)
 	struct winlink	*wl;
 
 	window_add_ref(w, __func__);
+	stream_mux_window_killed(w);
 	RB_FOREACH_SAFE(s, sessions, &sessions, s1) {
 		if (!session_has(s, w))
 			continue;
@@ -485,8 +480,9 @@ server_newer_detached_session(struct session *s_loop, struct session *s_out)
 void
 server_destroy_session(struct session *s)
 {
-	struct client	*c;
+	struct client	*c, *c1;
 	struct session	*s_new = NULL, *cs_new = NULL, *use_s;
+	struct winlink	*wl;
 	struct sort_criteria	 sort_crit = { .order = SORT_NAME };
 	int		 detach_on_destroy;
 
@@ -510,9 +506,40 @@ server_destroy_session(struct session *s)
 	    (detach_on_destroy == 1 || detach_on_destroy == 2))
 		cs_new = server_find_session(s, server_newer_session);
 
-	TAILQ_FOREACH(c, &clients, entry) {
+	TAILQ_FOREACH_SAFE(c, &clients, entry, c1) {
 		if (c->session != s)
 			continue;
+		if (c->flags & CLIENT_STREAM_MUX) {
+			if (c->mux_pinned_window != NULL) {
+				wl = NULL;
+				TAILQ_FOREACH(wl,
+				    &c->mux_pinned_window->winlinks, wentry) {
+					if (wl->session != s)
+						break;
+				}
+				if (wl != NULL) {
+					c->session = wl->session;
+					c->last_session = NULL;
+					continue;
+				}
+				stream_mux_close_client(c, 1000,
+				    "session closed");
+				continue;
+			}
+			use_s = s_new;
+			if (use_s == NULL &&
+			    (c->flags & CLIENT_NO_DETACH_ON_DESTROY))
+				use_s = cs_new;
+			if (use_s == NULL) {
+				stream_mux_close_client(c, 1000,
+				    "session closed");
+				continue;
+			}
+			c->session = NULL;
+			c->last_session = NULL;
+			server_client_set_session(c, use_s);
+			continue;
+		}
 		use_s = s_new;
 		if (use_s == NULL && (c->flags & CLIENT_NO_DETACH_ON_DESTROY))
 			use_s = cs_new;

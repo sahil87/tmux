@@ -129,6 +129,9 @@ tty_resize(struct tty *tty)
 	struct winsize	 ws;
 	u_int		 sx, sy, xpixel, ypixel;
 
+	if (c->flags & CLIENT_STREAM_MUX)
+		return;
+
 	if (ioctl(c->fd, TIOCGWINSZ, &ws) != -1) {
 		sx = ws.ws_col;
 		if (sx == 0) {
@@ -310,6 +313,69 @@ tty_open(struct tty *tty, char **cause)
 	return (0);
 }
 
+int
+tty_open_virtual(struct tty *tty, struct client *c, u_int sx, u_int sy,
+    char **caps, u_int ncaps, char **cause)
+{
+	memset(tty, 0, sizeof *tty);
+	tty->client = c;
+
+	tty->cstyle = SCREEN_CURSOR_DEFAULT;
+	tty->ccolour = -1;
+	tty->fg = tty->bg = -1;
+	tty->mouse_last_pane = -1;
+	tty->sx = sx;
+	tty->sy = sy;
+
+	tty_parse_client_features(c,
+	    "256,RGB,bpaste,clipboard,cstyle,extkeys,focus,hyperlinks,mouse,"
+	    "osc7,overline,progressbar,strikethrough,sync,title,usstyle,utf8",
+	    ",");
+
+	tty->term = tty_term_create(tty, c->term_name, caps, ncaps, cause);
+	if (tty->term == NULL)
+		return (-1);
+	tty->term->flags |= TERM_VT100LIKE|TERM_256COLOURS|TERM_RGBCOLOURS;
+
+	tty->in = evbuffer_new();
+	if (tty->in == NULL)
+		fatal("out of memory");
+	tty->out = evbuffer_new();
+	if (tty->out == NULL)
+		fatal("out of memory");
+
+	evtimer_set(&tty->clipboard_timer, tty_clipboard_query_callback, tty);
+	evtimer_set(&tty->start_timer, tty_start_timer_callback, tty);
+	evtimer_set(&tty->timer, tty_timer_callback, tty);
+
+	tty->flags = TTY_OPENED|TTY_STARTED|TTY_ALL_REQUEST_FLAGS;
+
+	tty_keys_build(tty);
+	tty_invalidate(tty);
+
+	return (0);
+}
+
+void
+tty_start_virtual_modes(struct tty *tty)
+{
+	tty_putcode(tty, TTYC_CLEAR);
+	tty_putcode(tty, TTYC_SMKX);
+	tty_putcode(tty, TTYC_CNORM);
+	if (tty_term_has(tty->term, TTYC_KMOUS)) {
+		tty_puts(tty, "\033[?1000l\033[?1002l\033[?1003l");
+		tty_puts(tty, "\033[?1006l\033[?1005l");
+	}
+	if (tty_term_has(tty->term, TTYC_ENBP))
+		tty_putcode(tty, TTYC_ENBP);
+	if (tty_use_margin(tty))
+		tty_putcode(tty, TTYC_ENMG);
+	if (options_get_number(global_options, "extended-keys"))
+		tty_puts(tty, tty_term_string(tty->term, TTYC_ENEKS));
+	if (options_get_number(global_options, "focus-events"))
+		tty_puts(tty, tty_term_string(tty->term, TTYC_ENFCS));
+}
+
 static void
 tty_start_timer_callback(__unused int fd, __unused short events, void *data)
 {
@@ -410,6 +476,8 @@ tty_send_requests(struct tty *tty)
 {
 	if (~tty->flags & TTY_STARTED)
 		return;
+	if (tty->client != NULL && (tty->client->flags & CLIENT_STREAM_MUX))
+		return;
 
 	if (tty->term->flags & TERM_VT100LIKE) {
 		if (~tty->flags & TTY_HAVEDA)
@@ -435,6 +503,8 @@ tty_repeat_requests(struct tty *tty, int force)
 	u_int		 n = t - tty->last_requests;
 
 	if (~tty->flags & TTY_STARTED)
+		return;
+	if (c != NULL && (c->flags & CLIENT_STREAM_MUX))
 		return;
 
 	if (!force && n <= TTY_REQUEST_LIMIT) {
@@ -469,6 +539,9 @@ tty_stop_tty(struct tty *tty)
 
 	event_del(&tty->timer);
 	tty->flags &= ~TTY_BLOCK;
+
+	if (c->flags & CLIENT_STREAM_MUX)
+		return;
 
 	event_del(&tty->event_in);
 	event_del(&tty->event_out);
@@ -533,9 +606,11 @@ tty_close(struct tty *tty)
 
 	if (tty->flags & TTY_OPENED) {
 		evbuffer_free(tty->in);
-		event_del(&tty->event_in);
+		if (~tty->client->flags & CLIENT_STREAM_MUX)
+			event_del(&tty->event_in);
 		evbuffer_free(tty->out);
-		event_del(&tty->event_out);
+		if (~tty->client->flags & CLIENT_STREAM_MUX)
+			event_del(&tty->event_out);
 
 		tty_term_free(tty->term);
 		tty_keys_free(tty);
@@ -583,6 +658,9 @@ tty_raw(struct tty *tty, const char *s)
 	struct client	*c = tty->client;
 	ssize_t		 n, slen;
 	u_int		 i;
+
+	if (c->flags & CLIENT_STREAM_MUX)
+		return;
 
 	slen = strlen(s);
 	for (i = 0; i < 5; i++) {
@@ -652,6 +730,13 @@ tty_add(struct tty *tty, const char *buf, size_t len)
 		tty->discarded += len;
 		return;
 	}
+	if ((c->flags & CLIENT_STREAM_MUX) &&
+	    c->mux_credit == 0 && !(tty->flags & TTY_SYNCING)) {
+		tty->flags |= TTY_BLOCK;
+		tty->discarded += len;
+		c->flags |= CLIENT_ALLREDRAWFLAGS;
+		return;
+	}
 
 	evbuffer_add(tty->out, buf, len);
 	log_debug("%s: %.*s", c->name, (int)len, buf);
@@ -659,6 +744,10 @@ tty_add(struct tty *tty, const char *buf, size_t len)
 
 	if (tty_log_fd != -1)
 		write(tty_log_fd, buf, len);
+	if (c->flags & CLIENT_STREAM_MUX) {
+		stream_mux_schedule_flush(c);
+		return;
+	}
 	if ((tty->flags & TTY_STARTED) &&
 	    !event_pending(&tty->event_out, EV_WRITE, NULL))
 		event_add(&tty->event_out, NULL);
@@ -957,7 +1046,7 @@ int
 tty_window_bigger(struct tty *tty)
 {
 	struct client	*c = tty->client;
-	struct window	*w = c->session->curw->window;
+	struct window	*w = server_client_window(c);
 
 	return (tty->sx < w->sx || tty->sy - status_line_size(c) < w->sy);
 }
@@ -979,7 +1068,7 @@ static int
 tty_window_offset1(struct tty *tty, u_int *ox, u_int *oy, u_int *sx, u_int *sy)
 {
 	struct client		*c = tty->client;
-	struct window		*w = c->session->curw->window;
+	struct window		*w = server_client_window(c);
 	struct window_pane	*wp = w->active;
 	u_int			 cx, cy, lines;
 
@@ -1045,9 +1134,7 @@ tty_update_window_offset(struct window *w)
 	struct client	*c;
 
 	TAILQ_FOREACH(c, &clients, entry) {
-		if (c->session != NULL &&
-		    c->session->curw != NULL &&
-		    c->session->curw->window == w)
+		if (server_client_window(c) == w)
 			tty_update_client_offset(c);
 	}
 }
@@ -1553,7 +1640,7 @@ tty_set_client_cb(struct tty_ctx *ttyctx, struct client *c)
 {
 	struct window_pane	*wp = ttyctx->arg;
 
-	if (c->session->curw->window != wp->window)
+	if (server_client_window(c) != wp->window)
 		return (0);
 	if (wp->layout_cell == NULL)
 		return (0);

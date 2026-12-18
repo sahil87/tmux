@@ -3074,7 +3074,7 @@ format_cb_version(__unused struct format_tree *ft)
 static void *
 format_cb_hexokit_features(__unused struct format_tree *ft)
 {
-	return (xstrdup("option-notify,no-target,no-pty"));
+	return (xstrdup("option-notify,no-target,no-pty,stream-mux"));
 }
 
 /* Callback for sixel_support. */
@@ -7024,6 +7024,8 @@ format_defaults(struct format_tree *ft, struct client *c, struct session *s,
 
 	if (s == NULL && c != NULL)
 		s = c->session;
+	if (wl == NULL && c != NULL && c->mux_pinned_window != NULL)
+		wl = server_client_winlink(c);
 	if (wl == NULL && s != NULL)
 		wl = s->curw;
 	if (wp == NULL && wl != NULL)

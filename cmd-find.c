@@ -888,16 +888,19 @@ cmd_find_from_client(struct cmd_find_state *fs, struct client *c, int flags)
 
 	/* If this is an attached client, all done. */
 	if (c->session != NULL) {
+		struct winlink	*wl = server_client_winlink(c);
+		struct window	*w = server_client_window(c);
+
 		cmd_find_clear_state(fs, flags);
 
-		fs->wp = c->session->curw->window->active;
-		if (fs->wp == NULL) {
+		if (w == NULL || wl == NULL || w->active == NULL) {
 			cmd_find_from_session(fs, c->session, flags);
 			return (0);
 		}
 		fs->s = c->session;
-		fs->wl = fs->s->curw;
-		fs->w = fs->wl->window;
+		fs->wl = wl;
+		fs->w = w;
+		fs->wp = w->active;
 
 		cmd_find_log_state(__func__, fs);
 		return (0);
@@ -1021,9 +1024,9 @@ cmd_find_target(struct cmd_find_state *fs, struct cmdq_item *item,
 			cmdq_error(item, "no current client");
 			goto error;
 		}
-		fs->wl = c->session->curw;
-		fs->wp = c->session->curw->window->active;
-		fs->w = c->session->curw->window;
+		fs->wl = server_client_winlink(c);
+		fs->w = server_client_window(c);
+		fs->wp = (fs->w != NULL) ? fs->w->active : NULL;
 		goto found;
 	}
 

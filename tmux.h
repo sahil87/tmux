@@ -2326,6 +2326,8 @@ struct client {
 #define CLIENT_CONTROL_DISCARD 0x10000000000ULL
 #define CLIENT_CONTROL_OPTION_NOTIFY 0x20000000000ULL
 #define CLIENT_CONTROL_NO_TARGET 0x40000000000ULL
+#define CLIENT_STREAM_MUX 0x80000000000ULL
+#define CLIENT_STREAM_MUX_HOST 0x100000000000ULL
 #define CLIENT_ALLREDRAWFLAGS		\
 	(CLIENT_REDRAWWINDOW|		\
 	 CLIENT_REDRAWSTATUS|		\
@@ -2391,6 +2393,14 @@ struct client {
 
 	u_int			*clipboard_panes;
 	u_int			 clipboard_npanes;
+
+	struct stream_mux	*stream_mux;
+	uint32_t		 mux_stream_id;
+	uint32_t		 mux_credit;
+	int			 mux_need_initial_paint;
+	int			 mux_pending_flush;
+	struct window		*mux_pinned_window;
+	RB_ENTRY(client)	 mux_entry;
 
 	TAILQ_ENTRY(client)	 entry;
 };
@@ -3001,6 +3011,9 @@ struct visible_ranges *tty_check_overlay_range(struct tty *, u_int, u_int,
 void	tty_sync_start(struct tty *);
 void	tty_sync_end(struct tty *);
 int	tty_open(struct tty *, char **);
+int	tty_open_virtual(struct tty *, struct client *, u_int, u_int, char **,
+	    u_int, char **);
+void	tty_start_virtual_modes(struct tty *);
 void	tty_close(struct tty *);
 void	tty_free(struct tty *);
 void	tty_update_features(struct tty *);
@@ -3366,6 +3379,12 @@ int	 server_client_handle_key_after(struct client *, struct key_event *,
 	     struct cmdq_item *, struct cmdq_item **);
 int	 server_client_key_prompt(struct cmdq_item *, void *);
 struct client *server_client_create(int);
+struct client *server_client_create_virtual(const char *, pid_t, const char *);
+struct window *server_client_window(struct client *);
+struct winlink *server_client_winlink(struct client *);
+void	 server_client_redraw_now(struct client *);
+void	 server_client_mux_resized(struct client *, u_int, u_int);
+void	 server_client_mux_update_latest(struct client *);
 int	 server_client_open(struct client *, char **);
 void	 server_client_unref(struct client *);
 void	 server_client_set_session(struct client *, struct session *);
@@ -3379,6 +3398,17 @@ void	 server_client_set_flags(struct client *, const char *);
 const char *server_client_get_flags(struct client *);
 void	 server_client_remove_pane(struct window_pane *);
 void	 server_client_print(struct client *, int, struct evbuffer *);
+
+/* stream-mux.c */
+void	 stream_mux_start(struct client *);
+void	 stream_mux_stop(struct client *);
+void	 stream_mux_shutdown(struct client *);
+void	 stream_mux_shutdown_all(void);
+void	 stream_mux_client_lost(struct client *);
+void	 stream_mux_close_client(struct client *, int, const char *);
+void	 stream_mux_window_killed(struct window *);
+void	 stream_mux_schedule_flush(struct client *);
+void	 stream_mux_flush_all(void);
 
 /* server-fn.c */
 void	 server_redraw_client(struct client *);
