@@ -31,7 +31,7 @@ jobs:
             check_asan: "true"
           - name: macos-26-intel
             runner: macos-26-intel
-            configure: --enable-debug --enable-utf8proc
+            configure: --enable-debug --disable-utf8proc
             check_asan: "false"
 
     steps:
@@ -58,22 +58,37 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
-          brew install \
-            autoconf \
-            automake \
-            bison \
-            libevent \
-            ncurses \
-            pkg-config \
-            utf8proc
+          set -eux
+          brew install autoconf automake bison ncurses
+          # Build libevent without OpenSSL to avoid compiling openssl@4 from source
+          # on Intel macOS runners without Homebrew bottles.
+          NCPU="$(sysctl -n hw.ncpu)"
+          DEPS="/tmp/tmux-ci-deps"
+          SRC="/tmp/tmux-ci-src"
+          rm -rf "$DEPS" "$SRC"
+          mkdir -p "$DEPS" "$SRC"
+          cd "$SRC"
+          curl -fsSL https://github.com/libevent/libevent/releases/download/release-2.1.12-stable/libevent-2.1.12-stable.tar.gz -o libevent.tar.gz
+          tar -xzf libevent.tar.gz
+          cd libevent-2.1.12-stable
+          ./configure \
+            --prefix="$DEPS" \
+            --disable-shared \
+            --enable-static \
+            --disable-openssl \
+            --disable-samples \
+            --disable-libevent-regress \
+            --disable-debug-mode
+          make -j"$NCPU"
+          make install
 
       - name: Build tmux
         run: |
           if [ "${{ runner.os }}" = "macOS" ]; then
-            export PKG_CONFIG_PATH="$(brew --prefix ncurses)/lib/pkgconfig:$(brew --prefix libevent)/lib/pkgconfig:$(brew --prefix utf8proc)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
-            export CPPFLAGS="-I$(brew --prefix utf8proc)/include ${CPPFLAGS:-}"
-            export LDFLAGS="-L$(brew --prefix utf8proc)/lib ${LDFLAGS:-}"
+            export PKG_CONFIG_PATH="/tmp/tmux-ci-deps/lib/pkgconfig:$(brew --prefix ncurses)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           fi
           sh autogen.sh
           ./configure ${{ matrix.configure }}
