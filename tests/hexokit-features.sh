@@ -103,8 +103,8 @@ pass "tmux -V reports '$ver'"
 
 TMUX_CMD new-session -d -s main -x 80 -y 24 'exec sleep 60'
 features=$(TMUX_CMD display-message -p '#{hexokit_features}')
-[ "$features" = "option-notify,no-target,no-pty" ] || \
-	fail "expected #{hexokit_features}='option-notify,no-target,no-pty', got '$features'"
+[ "$features" = "option-notify,no-target,no-pty,stream-mux" ] || \
+	fail "expected #{hexokit_features}='option-notify,no-target,no-pty,stream-mux', got '$features'"
 pass "#{hexokit_features} = $features"
 
 SID=$(TMUX_CMD display-message -t main -p '#{session_id}')

@@ -251,6 +251,10 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 	} else if (argc == 0) {
 		msg = MSG_COMMAND;
 		flags |= CLIENT_STARTSERVER;
+	} else if (argc == 1 && strcmp(argv[0], "stream-mux") == 0) {
+		msg = MSG_COMMAND;
+		flags |= CLIENT_NOSTARTSERVER|CLIENT_STREAM_MUX_HOST;
+		flags &= ~(CLIENT_CONTROL|CLIENT_CONTROLCONTROL);
 	} else {
 		msg = MSG_COMMAND;
 
@@ -322,7 +326,8 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 		fatal("pledge failed");
 
 	/* Load terminfo entry if any. */
-	if (isatty(STDIN_FILENO) &&
+	if ((~client_flags & CLIENT_STREAM_MUX_HOST) &&
+	    isatty(STDIN_FILENO) &&
 	    *termname != '\0' &&
 	    tty_term_read_list(termname, STDIN_FILENO, &caps, &ncaps,
 	    &cause) != 0) {
@@ -408,7 +413,9 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 	}
 
 	/* Print the exit message, if any, and exit. */
-	if (client_attached) {
+	if (client_flags & CLIENT_STREAM_MUX_HOST) {
+		/* Never write diagnostic text onto the binary mux stream. */
+	} else if (client_attached) {
 		if (client_exitreason != CLIENT_EXIT_NONE)
 			printf("[%s]\n", client_exit_message());
 
@@ -480,6 +487,10 @@ client_send_identify(const char *ttynam, const char *termname, char **caps,
 	proc_send(client_peer, MSG_IDENTIFY_CLIENTPID, -1, &pid, sizeof pid);
 
 	for (ss = environ; *ss != NULL; ss++) {
+		if ((client_flags & CLIENT_STREAM_MUX_HOST) &&
+		    (strncmp(*ss, "TMUX=", 5) == 0 ||
+		    strncmp(*ss, "TMUX_PANE=", 10) == 0))
+			continue;
 		sslen = strlen(*ss) + 1;
 		if (sslen > MAX_IMSGSIZE - IMSG_HEADER_SIZE)
 			continue;
@@ -532,7 +543,8 @@ client_signal(int sig)
 			}
 		}
 	} else if (!client_attached) {
-		if (sig == SIGTERM || sig == SIGHUP)
+		if (sig == SIGTERM || sig == SIGHUP ||
+		    ((client_flags & CLIENT_STREAM_MUX_HOST) && sig == SIGINT))
 			proc_exit(client_proc);
 	} else {
 		switch (sig) {

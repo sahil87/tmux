@@ -54,6 +54,7 @@ static int	server_client_dispatch_command(struct client *, struct imsg *);
 static int	server_client_dispatch_identify(struct client *, struct imsg *);
 static int	server_client_dispatch_shell(struct client *);
 static void	server_client_report_theme(struct client *, enum client_theme);
+static void	server_client_fire_resized(struct client *, u_int, u_int);
 
 /* Number of attached clients. */
 u_int
@@ -110,7 +111,7 @@ server_client_set_overlay(struct client *c, u_int delay,
 		c->tty.flags |= TTY_FREEZE;
 	if (c->overlay_mode == NULL)
 		c->tty.flags |= TTY_NOCURSOR;
-	window_update_focus(c->session->curw->window);
+	window_update_focus(server_client_window(c));
 	server_redraw_client(c);
 }
 
@@ -137,7 +138,7 @@ server_client_clear_overlay(struct client *c)
 
 	c->tty.flags &= ~(TTY_FREEZE|TTY_NOCURSOR);
 	if (c->session != NULL)
-		window_update_focus(c->session->curw->window);
+		window_update_focus(server_client_window(c));
 	server_redraw_client(c);
 }
 
@@ -325,6 +326,107 @@ server_client_create(int fd)
 	return (c);
 }
 
+/* Return the window currently viewed by client (honoring stream-mux pin). */
+struct window *
+server_client_window(struct client *c)
+{
+	if (c == NULL)
+		return (NULL);
+	if (c->mux_pinned_window != NULL)
+		return (c->mux_pinned_window);
+	if (c->session != NULL && c->session->curw != NULL)
+		return (c->session->curw->window);
+	return (NULL);
+}
+
+/* Return the winlink currently viewed by client (honoring stream-mux pin). */
+struct winlink *
+server_client_winlink(struct client *c)
+{
+	struct winlink	*wl;
+
+	if (c == NULL || c->session == NULL)
+		return (NULL);
+	if (c->mux_pinned_window != NULL) {
+		TAILQ_FOREACH(wl, &c->mux_pinned_window->winlinks, wentry) {
+			if (wl->session == c->session)
+				return (wl);
+		}
+		return (TAILQ_FIRST(&c->mux_pinned_window->winlinks));
+	}
+	return (c->session->curw);
+}
+
+/* Create a virtual client backed by stream-mux (no fd, no peer). */
+struct client *
+server_client_create_virtual(const char *name, pid_t pid, const char *cwd)
+{
+	struct client	*c;
+	u_int		 i;
+
+	c = xcalloc(1, sizeof *c);
+	c->references = 1;
+	c->peer = NULL;
+	c->pid = pid;
+
+	if (gettimeofday(&c->creation_time, NULL) != 0)
+		fatal("gettimeofday failed");
+	memcpy(&c->activity_time, &c->creation_time, sizeof c->activity_time);
+
+	c->environ = environ_create();
+
+	c->fd = -1;
+	c->out_fd = -1;
+
+	c->queue = cmdq_new();
+	RB_INIT(&c->files);
+
+	c->tty.sx = 80;
+	c->tty.sy = 24;
+
+	for (i = 0; i < COLOUR_THEME_COUNT; i++)
+		c->theme_colours[i] = 8;
+	c->theme = THEME_UNKNOWN;
+
+	status_init(c);
+	c->flags = CLIENT_TERMINAL|CLIENT_UTF8|CLIENT_IDENTIFIED|
+	    CLIENT_FOCUSED|CLIENT_ATTACHED|CLIENT_STREAM_MUX;
+
+	c->name = xstrdup(name);
+	c->ttyname = xstrdup(name);
+	c->cwd = xstrdup((cwd != NULL && *cwd != '\0') ? cwd : "/");
+
+	c->keytable = key_bindings_get_table("root", 1);
+	c->keytable->references++;
+
+	evtimer_set(&c->repeat_timer, server_client_repeat_timer, c);
+	evtimer_set(&c->click_timer, server_client_click_timer, c);
+	evtimer_set(&c->exit_timer, server_client_exit_timer, c);
+
+	c->click_wp = -1;
+
+	TAILQ_INIT(&c->input_requests);
+
+	TAILQ_INSERT_TAIL(&clients, c, entry);
+	log_debug("new virtual client %p (%s)", c, c->name);
+	return (c);
+}
+
+/* Notify resize event for a virtual stream-mux client. */
+void
+server_client_mux_resized(struct client *c, u_int old_sx, u_int old_sy)
+{
+	if (c->session != NULL)
+		server_client_fire_resized(c, old_sx, old_sy);
+}
+
+/* Update latest client for a virtual stream-mux client. */
+void
+server_client_mux_update_latest(struct client *c)
+{
+	server_client_update_latest(c);
+}
+
 /* Open client terminal if needed. */
 int
 server_client_open(struct client *c, char **cause)
@@ -378,11 +480,13 @@ server_client_attached_lost(struct client *c)
 	RB_FOREACH(w, windows, &windows) {
 		if (w->latest != c)
 			continue;
+		w->latest = NULL;
 
 		found = NULL;
 		TAILQ_FOREACH(loop, &clients, entry) {
 			s = loop->session;
-			if (loop == c || s == NULL || s->curw->window != w)
+			if (loop == c || s == NULL ||
+			    server_client_window(loop) != w)
 				continue;
 			if (found == NULL || timercmp(&loop->activity_time,
 			    &found->activity_time, >))
@@ -454,6 +558,8 @@ void
 server_client_set_session(struct client *c, struct session *s)
 {
 	struct session	*old = c->session;
+	struct window	*w;
+	struct winlink	*wl;
 
 	if (s != NULL && c->session != NULL && c->session != s)
 		c->last_session = c->session;
@@ -465,13 +571,18 @@ server_client_set_session(struct client *c, struct session *s)
 	if (old != NULL && old->curw != NULL)
 		window_update_focus(old->curw->window);
 	if (s != NULL) {
-		s->curw->window->latest = c;
+		w = server_client_window(c);
+		wl = server_client_winlink(c);
+		if (w != NULL)
+			w->latest = c;
 		recalculate_sizes();
-		window_update_focus(s->curw->window);
+		if (w != NULL)
+			window_update_focus(w);
 		session_update_activity(s, NULL);
 		session_theme_changed(s);
 		gettimeofday(&s->last_attached_time, NULL);
-		s->curw->flags &= ~WINLINK_ALERTFLAGS;
+		if (wl != NULL)
+			wl->flags &= ~WINLINK_ALERTFLAGS;
 		alerts_check_session(s);
 		tty_update_client_offset(c);
 		status_timer_start(c);
@@ -492,6 +603,12 @@ server_client_lost(struct client *c)
 	if (cfg_client == c)
 		cfg_client = NULL;
 	c->flags |= CLIENT_DEAD;
+
+	if (c->flags & CLIENT_STREAM_MUX_HOST)
+		stream_mux_stop(c);
+	if (c->flags & CLIENT_STREAM_MUX)
+		stream_mux_client_lost(c);
+	c->mux_pinned_window = NULL;
 
 	server_client_clear_overlay(c);
 	status_prompt_clear(c);
@@ -551,11 +668,15 @@ server_client_lost(struct client *c)
 	format_lost_client(c);
 	environ_free(c->environ);
 
-	proc_remove_peer(c->peer);
-	c->peer = NULL;
+	if (c->peer != NULL) {
+		proc_remove_peer(c->peer);
+		c->peer = NULL;
+	}
 
-	if (c->out_fd != -1)
+	if (c->out_fd != -1) {
 		close(c->out_fd);
+		c->out_fd = -1;
+	}
 	if (c->fd != -1) {
 		close(c->fd);
 		c->fd = -1;
@@ -604,7 +725,8 @@ server_client_suspend(struct client *c)
 {
 	struct session	*s = c->session;
 
-	if (s == NULL || (c->flags & CLIENT_UNATTACHEDFLAGS))
+	if (s == NULL || (c->flags & CLIENT_UNATTACHEDFLAGS) ||
+	    (c->flags & CLIENT_STREAM_MUX))
 		return;
 
 	tty_stop_tty(&c->tty);
@@ -637,7 +759,7 @@ server_client_exec(struct client *c, const char *cmd)
 	const char	*shell;
 	size_t		 cmdsize, shellsize;
 
-	if (*cmd == '\0')
+	if (*cmd == '\0' || c->peer == NULL)
 		return;
 	cmdsize = strlen(cmd) + 1;
 
@@ -690,7 +812,7 @@ server_client_in_scrollbar_area(struct window_pane *wp, int px, int py)
 static void
 server_client_update_scrollbar_hover(struct client *c, int type, int px, int py)
 {
-	struct window		*w = c->session->curw->window;
+	struct window		*w = server_client_window(c);
 	struct window_pane	*wp;
 
 	if (type != KEYC_TYPE_MOUSEMOVE)
@@ -862,7 +984,7 @@ server_client_check_mouse(struct client *c, struct key_event *event)
 {
 	struct mouse_event		*m = &event->m;
 	struct session			*s = c->session, *fs;
-	struct window			*w = s->curw->window;
+	struct window			*w = server_client_window(c);
 	struct winlink			*fwl;
 	struct window_pane		*wp, *fwp, *lwp = NULL;
 	u_int				 x, y, sx, sy, px, py, n, sl_mpos = 0;
@@ -1379,7 +1501,9 @@ server_client_update_latest(struct client *c)
 
 	if (c->session == NULL)
 		return;
-	w = c->session->curw->window;
+	w = server_client_window(c);
+	if (w == NULL)
+		return;
 
 	if (w->latest == c)
 		return;
@@ -1467,7 +1591,7 @@ server_client_key_callback(struct cmdq_item *item, void *data)
 	if (server_client_handle_key0(c, event, NULL, NULL, 1) == 0)
 		goto out;
 
-	wl = s->curw;
+	wl = server_client_winlink(c);
 
 	/* Update the activity timer. */
 	memcpy(&c->last_activity_time, &c->activity_time,
@@ -1726,7 +1850,7 @@ out:
 static int
 server_client_handle_menu_key(struct client *c, struct key_event *event)
 {
-	struct window		*w = c->session->curw->window;
+	struct window		*w = server_client_window(c);
 	struct key_event	 new_event;
 	struct mouse_event	*m;
 	u_int			 ox, oy, sx, sy;
@@ -1814,7 +1938,7 @@ server_client_handle_key0(struct client *c, struct key_event *event,
 
 		server_client_clear_overlay(c);
 
-		wp = s->curw->window->active;
+		wp = server_client_window(c)->active;
 		if (server_client_handle_dead_key(wp, event->key))
 			return (0);
 		if (wp != NULL && wp == wp->window->modal &&
@@ -1828,7 +1952,8 @@ server_client_handle_key0(struct client *c, struct key_event *event,
 		    TAILQ_EMPTY(&wp->modes) &&
 		    !KEYC_IS_MOUSE(event->key)) {
 			if (~wp->flags & PANE_EXITED) {
-				window_pane_key(wp, c, s, s->curw, event->key,
+				window_pane_key(wp, c, s,
+				    server_client_winlink(c), event->key,
 				    &event->m);
 				return (0);
 			}
@@ -1847,9 +1972,10 @@ server_client_handle_key0(struct client *c, struct key_event *event,
 			}
 		}
 
-		wp = s->curw->window->active;
+		wp = server_client_window(c)->active;
 		if (wp == NULL || !window_pane_has_prompt(wp)) {
-			TAILQ_FOREACH(wp, &s->curw->window->panes, entry) {
+			TAILQ_FOREACH(wp, &server_client_window(c)->panes,
+			    entry) {
 				if (window_pane_has_prompt(wp) &&
 				    window_pane_is_visible(wp))
 					break;
@@ -1937,7 +2063,7 @@ server_client_handle_key_after(struct client *c, struct key_event *event,
 void
 server_client_loop(void)
 {
-	struct client			*c;
+	struct client			*c, *c1;
 	struct window			*w;
 	struct window_pane		*wp;
 	struct window_mode_entry	*wme;
@@ -1959,9 +2085,11 @@ server_client_loop(void)
 	}
 
 	/* Check clients. */
-	TAILQ_FOREACH(c, &clients, entry) {
+	TAILQ_FOREACH_SAFE(c, &clients, entry, c1) {
 		server_client_check_exit(c, 0);
-		if (c->session != NULL && c->session->curw != NULL) {
+		if (c->flags & CLIENT_DEAD)
+			continue;
+		if (c->session != NULL && server_client_window(c) != NULL) {
 			server_client_check_modes(c);
 			server_client_check_redraw(c);
 			server_client_reset_state(c);
@@ -1989,6 +2117,9 @@ server_client_loop(void)
 		TAILQ_FOREACH(wp, &w->panes, entry)
 			window_pane_send_theme_update(wp);
 	}
+
+	/* Flush any pending stream-mux virtual client output frames. */
+	stream_mux_flush_all();
 }
 
 /* Check if window needs to be resized. */
@@ -1996,6 +2127,7 @@ static void
 server_client_check_window_resize(struct window *w)
 {
 	struct winlink	*wl;
+	struct client	*c;
 
 	if (~w->flags & WINDOW_RESIZE)
 		return;
@@ -2004,8 +2136,15 @@ server_client_check_window_resize(struct window *w)
 		if (wl->session->attached != 0 && wl->session->curw == wl)
 			break;
 	}
-	if (wl == NULL)
-		return;
+	if (wl == NULL) {
+		TAILQ_FOREACH(c, &clients, entry) {
+			if (c->mux_pinned_window == w &&
+			    (~c->flags & CLIENT_UNATTACHEDFLAGS))
+				break;
+		}
+		if (c == NULL)
+			return;
+	}
 
 	log_debug("%s: resizing window @%u", __func__, w->id);
 	resize_window(w, w->new_sx, w->new_sy, w->new_xpixel, w->new_ypixel);
@@ -2220,8 +2359,9 @@ static void
 server_client_reset_state(struct client *c)
 {
 	struct tty		*tty = &c->tty;
-	struct window		*w = c->session->curw->window;
-	struct window_pane	*wp = w->active, *loop;
+	struct window		*w = server_client_window(c);
+	struct window_pane	*wp;
+	struct window_pane	*loop;
 	struct screen		*s = NULL;
 	struct options		*oo = c->session->options;
 	int			 mode = 0, cursor, flags, pane_mode = 0;
@@ -2231,6 +2371,11 @@ server_client_reset_state(struct client *c)
 
 	if (c->flags & (CLIENT_CONTROL|CLIENT_SUSPENDED))
 		return;
+	if (w == NULL)
+		return;
+	if ((c->flags & CLIENT_STREAM_MUX) && (tty->flags & TTY_BLOCK))
+		return;
+	wp = w->active;
 
 	/* Disable the block flag. */
 	flags = (tty->flags & TTY_BLOCK);
@@ -2442,6 +2587,14 @@ server_client_check_exit(struct client *c, int force)
 	if (~c->flags & CLIENT_EXIT)
 		return;
 
+	if (c->flags & CLIENT_STREAM_MUX) {
+		stream_mux_close_client(c, 1000,
+		    c->exit_message != NULL ? c->exit_message : "detached");
+		return;
+	}
+	if (c->flags & CLIENT_STREAM_MUX_HOST)
+		stream_mux_stop(c);
+
 	if (c->flags & CLIENT_CONTROL) {
 		if (force)
 			control_discard_all(c);
@@ -2504,11 +2657,13 @@ server_client_redraw_timer(__unused int fd, __unused short events,
 static void
 server_client_check_modes(struct client *c)
 {
-	struct window			*w = c->session->curw->window;
+	struct window			*w = server_client_window(c);
 	struct window_pane		*wp;
 	struct window_mode_entry	*wme;
 
 	if (c->flags & (CLIENT_CONTROL|CLIENT_SUSPENDED))
+		return;
+	if (w == NULL)
 		return;
 	if (~c->flags & CLIENT_REDRAWSTATUS)
 		return;
@@ -2523,10 +2678,11 @@ server_client_check_modes(struct client *c)
 static int
 server_client_any_pane_redraw(struct client *c)
 {
-	struct session		*s = c->session;
-	struct window		*w = s->curw->window;
+	struct window		*w = server_client_window(c);
 	struct window_pane	*wp;
 
+	if (w == NULL)
+		return (0);
 	if (c->flags & CLIENT_REDRAWWINDOW)
 		return (1);
 	TAILQ_FOREACH(wp, &w->panes, entry) {
@@ -2542,7 +2698,7 @@ server_client_check_redraw(struct client *c)
 {
 	struct session		*s = c->session;
 	struct tty		*tty = &c->tty;
-	struct window		*w = s->curw->window;
+	struct window		*w = server_client_window(c);
 	struct window_pane	*wp;
 	int			 needed, tflags, mode = tty->mode;
 	struct timeval		 tv = { .tv_usec = 1000 };
@@ -2550,6 +2706,8 @@ server_client_check_redraw(struct client *c)
 	size_t			 n;
 
 	if (c->flags & (CLIENT_CONTROL|CLIENT_SUSPENDED))
+		return;
+	if (w == NULL)
 		return;
 	if (c->flags & CLIENT_ALLREDRAWFLAGS) {
 		log_debug("%s: redraw%s%s%s%s%s", c->name,
@@ -2582,11 +2740,15 @@ server_client_check_redraw(struct client *c)
 			log_debug("%s: redraw deferred (%zu left)", c->name, n);
 		else
 			log_debug("%s: redraw deferred (blocked)", c->name);
-		if (!evtimer_initialized(&ev))
-			evtimer_set(&ev, server_client_redraw_timer, NULL);
-		if (!evtimer_pending(&ev, NULL)) {
-			log_debug("redraw timer started");
-			evtimer_add(&ev, &tv);
+		if (!((c->flags & CLIENT_STREAM_MUX) &&
+		    (tty->flags & TTY_BLOCK))) {
+			if (!evtimer_initialized(&ev))
+				evtimer_set(&ev, server_client_redraw_timer,
+				    NULL);
+			if (!evtimer_pending(&ev, NULL)) {
+				log_debug("redraw timer started");
+				evtimer_add(&ev, &tv);
+			}
 		}
 		TAILQ_FOREACH(wp, &w->panes, entry) {
 			if (wp->flags & PANE_REDRAW) {
@@ -2651,6 +2813,46 @@ server_client_check_redraw(struct client *c)
 	log_debug("%s: redraw added %zu bytes", c->name, c->redraw);
 }
 
+/*
+ * Perform an immediate atomic synchronized full redraw for a stream-mux
+ * virtual client (used on OP_OPEN and OP_SWITCH).
+ */
+void
+server_client_redraw_now(struct client *c)
+{
+	struct session	*s = c->session;
+	struct tty	*tty = &c->tty;
+	int		 tflags, mode = tty->mode;
+
+	if (s == NULL || server_client_window(c) == NULL)
+		return;
+
+	tty_sync_start(tty);
+	tty_start_virtual_modes(tty);
+	tty_invalidate(tty);
+
+	c->flags |= CLIENT_ALLREDRAWFLAGS;
+	tflags = tty->flags & (TTY_BLOCK|TTY_FREEZE|TTY_NOCURSOR);
+	tty->flags = (tty->flags & ~(TTY_BLOCK|TTY_FREEZE))|TTY_NOCURSOR;
+
+	if (options_get_number(s->options, "set-titles")) {
+		server_client_set_title(c);
+		server_client_set_path(c);
+	}
+	server_client_set_progress_bar(c);
+	redraw_screen(c);
+
+	tty->flags = (tty->flags & ~TTY_NOCURSOR)|(tflags & TTY_NOCURSOR);
+	tty_update_mode(tty, mode, NULL);
+	tty->flags = (tty->flags & ~(TTY_BLOCK|TTY_FREEZE|TTY_NOCURSOR))|tflags;
+
+	c->flags &= ~(CLIENT_ALLREDRAWFLAGS|CLIENT_REDRAWSCROLLBARS|
+	    CLIENT_STATUSFORCE);
+	c->redraw = 0;
+
+	server_client_reset_state(c);
+}
+
 /* Set client title. */
 static void
 server_client_set_title(struct client *c)
@@ -2680,15 +2882,15 @@ server_client_set_title(struct client *c)
 static void
 server_client_set_path(struct client *c)
 {
-	struct session	*s = c->session;
+	struct window	*w = server_client_window(c);
 	const char	*path;
 
-	if (s->curw == NULL || s->curw->window->active == NULL)
+	if (w == NULL || w->active == NULL)
 		return;
-	if (s->curw->window->active->base.path == NULL)
+	if (w->active->base.path == NULL)
 		path = "";
 	else
-		path = s->curw->window->active->base.path;
+		path = w->active->base.path;
 	if (c->path == NULL || strcmp(path, c->path) != 0) {
 		free(c->path);
 		c->path = xstrdup(path);
@@ -2700,12 +2902,12 @@ server_client_set_path(struct client *c)
 static void
 server_client_set_progress_bar(struct client *c)
 {
-	struct session		*s = c->session;
+	struct window		*w = server_client_window(c);
 	struct progress_bar	*pane_pb;
 
-	if (s->curw == NULL || s->curw->window->active == NULL)
+	if (w == NULL || w->active == NULL)
 		return;
-	pane_pb = &s->curw->window->active->base.progress_bar;
+	pane_pb = &w->active->base.progress_bar;
 	if (pane_pb->state == c->progress_bar.state &&
 	    pane_pb->progress == c->progress_bar.progress)
 		return;
@@ -2871,7 +3073,8 @@ server_client_command_done(struct cmdq_item *item, __unused void *data)
 	else if (~c->flags & CLIENT_EXIT) {
 		if (c->flags & CLIENT_CONTROL)
 			control_ready(c);
-		tty_send_requests(&c->tty);
+		if (!(c->flags & (CLIENT_STREAM_MUX|CLIENT_STREAM_MUX_HOST)))
+			tty_send_requests(&c->tty);
 	}
 	return (CMD_RETURN_NORMAL);
 }
@@ -3067,7 +3270,9 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
 	c->out_fd = dup(c->fd);
 #endif
 
-	if (c->flags & CLIENT_CONTROL)
+	if (c->flags & CLIENT_STREAM_MUX_HOST) {
+		/* Keep stdin/stdout pipes open for stream_mux_start(). */
+	} else if (c->flags & CLIENT_CONTROL)
 		control_start(c);
 	else if (c->fd != -1) {
 		if (tty_init(&c->tty, c) != 0) {
@@ -3204,7 +3409,8 @@ server_client_set_flags(struct client *c, const char *flags)
 			control_reset_offsets(c);
 	}
 	free(copy);
-	proc_send(c->peer, MSG_FLAGS, -1, &c->flags, sizeof c->flags);
+	if (c->peer != NULL)
+		proc_send(c->peer, MSG_FLAGS, -1, &c->flags, sizeof c->flags);
 }
 
 /* Get client flags. This is only flags useful to show to users. */
@@ -3219,6 +3425,8 @@ server_client_get_flags(struct client *c)
 		strlcat(s, "attached,", sizeof s);
 	if (c->flags & CLIENT_FOCUSED)
 		strlcat(s, "focused,", sizeof s);
+	if (c->flags & CLIENT_STREAM_MUX)
+		strlcat(s, "stream-mux,", sizeof s);
 	if (c->flags & CLIENT_CONTROL)
 		strlcat(s, "control-mode,", sizeof s);
 	if (c->flags & CLIENT_IGNORESIZE)
@@ -3310,7 +3518,7 @@ server_client_print(struct client *c, int parse, struct evbuffer *evb)
 		goto out;
 	}
 
-	wp = c->session->curw->window->active;
+	wp = server_client_window(c)->active;
 	wme = TAILQ_FIRST(&wp->modes);
 	if (wme == NULL || wme->mode != &window_view_mode)
 		window_pane_set_mode(wp, NULL, &window_view_mode, NULL, NULL,

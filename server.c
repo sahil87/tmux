@@ -318,8 +318,10 @@ server_send_exit(void)
 
 	cmd_wait_for_flush();
 
+	stream_mux_shutdown_all();
+
 	TAILQ_FOREACH_SAFE(c, &clients, entry, c1) {
-		if (c->flags & CLIENT_SUSPENDED)
+		if (c->flags & (CLIENT_SUSPENDED|CLIENT_STREAM_MUX))
 			server_client_lost(c);
 		else {
 			c->flags |= CLIENT_EXIT;

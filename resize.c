@@ -120,7 +120,12 @@ clients_with_window(struct window *w)
 	u_int		 n = 0;
 
 	TAILQ_FOREACH(loop, &clients, entry) {
-		if (ignore_client_size(loop) || !session_has(loop->session, w))
+		if (ignore_client_size(loop))
+			continue;
+		if (loop->mux_pinned_window != NULL) {
+			if (loop->mux_pinned_window != w)
+				continue;
+		} else if (!session_has(loop->session, w))
 			continue;
 		if (++n > 1)
 			break;
@@ -273,6 +278,8 @@ static int
 default_window_size_skip_client(struct client *loop, __unused int type,
     __unused int current, struct session *s, struct window *w)
 {
+	if (loop->mux_pinned_window != NULL)
+		return (w == NULL || loop->mux_pinned_window != w);
 	if (w != NULL && !session_has(loop->session, w))
 		return (1);
 	if (w == NULL && loop->session != s)
@@ -343,6 +350,13 @@ static int
 recalculate_size_skip_client(struct client *loop, __unused int type,
     int current, __unused struct session *s, struct window *w)
 {
+	/*
+	 * A window-pinned stream-mux client only contributes its size to its
+	 * pinned window.
+	 */
+	if (loop->mux_pinned_window != NULL)
+		return (loop->mux_pinned_window != w);
+
 	/*
 	 * If the current flag is set, then skip any client where this window
 	 * is not the current window - this is used for aggressive-resize.
