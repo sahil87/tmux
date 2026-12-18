@@ -31,7 +31,7 @@ jobs:
             check_asan: "true"
           - name: macos-26-intel
             runner: macos-26-intel
-            configure: --enable-debug
+            configure: --enable-debug --enable-utf8proc
             check_asan: "false"
 
     steps:
@@ -65,12 +65,15 @@ jobs:
             bison \
             libevent \
             ncurses \
-            pkg-config
+            pkg-config \
+            utf8proc
 
       - name: Build tmux
         run: |
           if [ "${{ runner.os }}" = "macOS" ]; then
-            export PKG_CONFIG_PATH="$(brew --prefix ncurses)/lib/pkgconfig:$(brew --prefix libevent)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+            export PKG_CONFIG_PATH="$(brew --prefix ncurses)/lib/pkgconfig:$(brew --prefix libevent)/lib/pkgconfig:$(brew --prefix utf8proc)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+            export CPPFLAGS="-I$(brew --prefix utf8proc)/include ${CPPFLAGS:-}"
+            export LDFLAGS="-L$(brew --prefix utf8proc)/lib ${LDFLAGS:-}"
           fi
           sh autogen.sh
           ./configure ${{ matrix.configure }}
