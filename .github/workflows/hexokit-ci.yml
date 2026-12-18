@@ -29,8 +29,8 @@ jobs:
             runner: ubuntu-latest
             configure: --enable-debug --enable-asan
             check_asan: "true"
-          - name: macos-latest
-            runner: macos-latest
+          - name: macos-26-intel
+            runner: macos-26-intel
             configure: --enable-debug
             check_asan: "false"
 
