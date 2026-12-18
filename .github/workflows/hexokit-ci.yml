@@ -31,7 +31,7 @@ jobs:
             check_asan: "true"
           - name: macos-26-intel
             runner: macos-26-intel
-            configure: --enable-debug --disable-utf8proc
+            configure: --enable-debug --disable-utf8proc --disable-jemalloc
             check_asan: "false"
 
     steps:
