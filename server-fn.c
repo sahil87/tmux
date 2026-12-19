@@ -73,8 +73,13 @@ server_redraw_session(struct session *s)
 	struct client	*c;
 
 	TAILQ_FOREACH(c, &clients, entry) {
-		if (c->session == s)
-			server_redraw_client(c);
+		if (c->session != s)
+			continue;
+		if (c->mux_pinned_window != NULL) {
+			server_status_client(c);
+			continue;
+		}
+		server_redraw_client(c);
 	}
 }
 

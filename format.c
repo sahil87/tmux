@@ -3074,7 +3074,7 @@ format_cb_version(__unused struct format_tree *ft)
 static void *
 format_cb_hexokit_features(__unused struct format_tree *ft)
 {
-	return (xstrdup("option-notify,no-target,no-pty,stream-mux"));
+	return (xstrdup("option-notify,no-target,no-pty,stream-mux,stream-mux-paced"));
 }
 
 /* Callback for sixel_support. */

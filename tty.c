@@ -1715,6 +1715,8 @@ tty_sync_end(struct tty *tty)
 		log_debug("%s sync end", tty->client->name);
 		tty_putcode_i(tty, TTYC_SYNC, 2);
 	}
+	if (tty->client != NULL && (tty->client->flags & CLIENT_STREAM_MUX))
+		stream_mux_sync_ended(tty->client);
 }
 
 static int
