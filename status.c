@@ -45,6 +45,8 @@ status_timer_callback(__unused int fd, __unused short events, void *arg)
 
 	if (s == NULL)
 		return;
+	if ((c->flags & CLIENT_STREAM_MUX) && status_line_size(c) == 0)
+		return;
 
 	if (c->message_string == NULL && c->prompt == NULL)
 		c->flags |= CLIENT_REDRAWSTATUS;
@@ -68,7 +70,8 @@ status_timer_start(struct client *c)
 	else
 		evtimer_set(&c->status.timer, status_timer_callback, c);
 
-	if (s != NULL && options_get_number(s->options, "status"))
+	if (s != NULL && options_get_number(s->options, "status") &&
+	    (!(c->flags & CLIENT_STREAM_MUX) || status_line_size(c) != 0))
 		status_timer_callback(-1, 0, c);
 }
 

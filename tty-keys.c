@@ -1029,13 +1029,19 @@ complete_key:
 
 	/* Check for focus events. */
 	if (key == KEYC_FOCUS_OUT) {
+		struct window *fw = server_client_window(c);
+
 		c->flags &= ~CLIENT_FOCUSED;
-		window_update_focus(c->session->curw->window);
+		if (fw != NULL)
+			window_update_focus(fw);
 		events_fire_client("client-focus-out", c);
 	} else if (key == KEYC_FOCUS_IN) {
+		struct window *fw = server_client_window(c);
+
 		c->flags |= CLIENT_FOCUSED;
 		events_fire_client("client-focus-in", c);
-		window_update_focus(c->session->curw->window);
+		if (fw != NULL)
+			window_update_focus(fw);
 	}
 
 	/* Fire the key. */

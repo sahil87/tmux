@@ -1700,6 +1700,8 @@ redraw_draw(struct client *c, struct window_pane *wp, int flags)
 			redraw = status_message_redraw(c);
 		else if (c->prompt != NULL)
 			redraw = status_prompt_redraw(c);
+		else if (status_line_size(c) == 0)
+			redraw = 0;
 		else
 			redraw = status_redraw(c);
 		if (!redraw && !REDRAW_IS_ALL(flags)) {

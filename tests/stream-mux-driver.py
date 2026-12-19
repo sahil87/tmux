@@ -236,11 +236,12 @@ def main():
         tmux_cmd(tmux_bin, sock, "new-session", "-d", "-s", "s1", "-x", "80", "-y", "24", "sh")
         w1 = tmux_cmd(tmux_bin, sock, "display-message", "-t", "s1", "-p", "#{window_id}").stdout.strip()
 
-        # Verify #{hexokit_features} includes stream-mux.
+        # Verify #{hexokit_features} includes stream-mux and stream-mux-paced.
         feats = tmux_cmd(tmux_bin, sock, "display-message", "-p", "#{hexokit_features}").stdout.strip()
-        if "stream-mux" not in feats.split(","):
-            fail(f"#{ '{hexokit_features}' } missing stream-mux: {feats!r}")
-        passed(f"#{{hexokit_features}} contains stream-mux ({feats})")
+        feat_list = feats.split(",")
+        if "stream-mux" not in feat_list or "stream-mux-paced" not in feat_list:
+            fail(f"#{{hexokit_features}} missing stream-mux/stream-mux-paced: {feats!r}")
+        passed(f"#{{hexokit_features}} contains stream-mux and stream-mux-paced ({feats})")
 
         # Second window in s1 (for isolate test) with unique marker.
         w2 = tmux_cmd(
@@ -266,7 +267,7 @@ def main():
         hello = json.loads(payload.decode("utf-8"))
         if hello.get("v") != 1 or not isinstance(hello.get("pid"), int) or hello.get("mux_pid") != mux.proc.pid:
             fail(f"unexpected OP_HELLO payload: {hello!r}")
-        for req_feat in ("stream-mux", "isolate", "switch", "credit", "sync-init"):
+        for req_feat in ("stream-mux", "stream-mux-paced", "isolate", "switch", "credit", "sync-init"):
             if req_feat not in hello.get("features", []):
                 fail(f"OP_HELLO missing feature {req_feat!r}: {hello!r}")
         passed(f"OP_HELLO handshake valid (server pid={hello['pid']}, mux_pid={hello['mux_pid']})")
@@ -621,7 +622,279 @@ def main():
         tmux_cmd(tmux_bin, sock, "kill-session", "-t", w_esc)
         passed(f"OP_OPENED properly JSON-escapes special characters in session name ({actual_sess_name!r})")
 
-        # 16. kill-server while stream-mux is attached exits < 1s, delivers OP_CLOSED, and stops server.
+        # 16. Rapid alternating OP_OPEN + OP_CLOSE + OP_SWITCH with isolate:true
+        #     alongside a concurrent home stream (50 iterations, < 100ms each, zero stalls).
+        tmux_cmd(
+            tmux_bin, sock, "new-session", "-d", "-s", "r1_host", "-x", "80", "-y", "24",
+            "sh -c 'printf \"HOME_SENTINEL_A\\n\"; exec sleep 60'"
+        )
+        r1_host_a = tmux_cmd(tmux_bin, sock, "display-message", "-t", "r1_host", "-p", "#{window_id}").stdout.strip()
+        r1_host_b = tmux_cmd(
+            tmux_bin, sock, "new-window", "-d", "-t", "r1_host", "-P", "-F", "#{window_id}",
+            "sh -c 'printf \"HOME_SENTINEL_B\\n\"; exec sleep 60'"
+        ).stdout.strip()
+        tmux_cmd(
+            tmux_bin, sock, "new-session", "-d", "-s", "r1_for", "-x", "80", "-y", "24",
+            "sh -c 'printf \"ISO_SENTINEL_A\\n\"; exec sleep 60'"
+        )
+        r1_for_a = tmux_cmd(tmux_bin, sock, "display-message", "-t", "r1_for", "-p", "#{window_id}").stdout.strip()
+        r1_for_b = tmux_cmd(
+            tmux_bin, sock, "new-window", "-d", "-t", "r1_for", "-P", "-F", "#{window_id}",
+            "sh -c 'printf \"ISO_SENTINEL_B\\n\"; exec sleep 60'"
+        ).stdout.strip()
+        tmux_cmd(tmux_bin, sock, "set-option", "-t", "r1_host", "status", "off")
+        tmux_cmd(tmux_bin, sock, "set-option", "-t", "r1_for", "status", "off")
+        time.sleep(0.25)
+
+        mux_r1 = MuxConn(tmux_bin, sock)
+        muxes.append(mux_r1)
+        op, _, _ = mux_r1.recv_expect()
+        if op != OP_HELLO:
+            fail("expected OP_HELLO on mux_r1")
+
+        # Initial open of home stream (20) + isolated foreign stream (21).
+        mux_r1.send(OP_OPEN, 20, {"window_id": r1_host_a, "cols": 80, "rows": 24, "isolate": False})
+        mux_r1.send(OP_OPEN, 21, {"window_id": r1_for_a, "cols": 80, "rows": 24, "isolate": True})
+        # Collect both initial paints concurrently.
+        def collect_concurrent_paints(m, expected_sids, timeout=2.0, allow_closed_sids=()):
+            opened_map = {}
+            data_map = {s: bytearray() for s in expected_sids}
+            done_set = set()
+            deadline = time.monotonic() + timeout
+            while len(done_set) < len(expected_sids):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    fail(
+                        f"timed out waiting for concurrent paints: done={done_set}, "
+                        f"expected={expected_sids}, opened={list(opened_map.keys())}"
+                    )
+                item = m.recv(timeout=rem)
+                if item is None:
+                    continue
+                if item == "EOF":
+                    fail("unexpected EOF during concurrent paint collection")
+                op_c, sid_c, pl_c = item
+                if op_c == OP_CLOSED and sid_c in allow_closed_sids:
+                    continue
+                if sid_c not in data_map:
+                    continue
+                if op_c == OP_OPENED:
+                    opened_map[sid_c] = json.loads(pl_c.decode("utf-8"))
+                    data_map[sid_c].clear()
+                elif op_c == OP_DATA_OUT:
+                    if sid_c not in opened_map:
+                        continue
+                    data_map[sid_c].extend(pl_c)
+                    if SYNC_END in data_map[sid_c]:
+                        done_set.add(sid_c)
+                elif op_c == OP_CLOSED:
+                    fail(f"unexpected OP_CLOSED on sid={sid_c}: {pl_c!r}")
+            return opened_map, {s: bytes(b) for s, b in data_map.items()}
+
+        opened_init, data_init = collect_concurrent_paints(mux_r1, [20, 21])
+        if b"HOME_SENTINEL_A" not in data_init[20] or b"ISO_SENTINEL_A" not in data_init[21]:
+            fail("initial concurrent home+isolated paint missing expected sentinels")
+
+        max_iter_ms = 0.0
+        for i in range(50):
+            to_b = (i % 2 == 0)
+            target_home = r1_host_b if to_b else r1_host_a
+            target_iso = r1_for_b if to_b else r1_for_a
+            want_home = b"HOME_SENTINEL_B" if to_b else b"HOME_SENTINEL_A"
+            want_iso = b"ISO_SENTINEL_B" if to_b else b"ISO_SENTINEL_A"
+
+            mux_r1.send_credit(20, 65536)
+            t_it = time.monotonic()
+            if i % 2 == 0:
+                # Concurrent OP_SWITCH (home) + OP_CLOSE + OP_OPEN (isolated)
+                mux_r1.send(OP_SWITCH, 20, {"window_id": target_home, "cols": 80, "rows": 24, "isolate": False})
+                mux_r1.send(OP_CLOSE, 21)
+                mux_r1.send(OP_OPEN, 21, {"window_id": target_iso, "cols": 80, "rows": 24, "isolate": True})
+                om, dm = collect_concurrent_paints(mux_r1, [20, 21], timeout=1.0, allow_closed_sids=(21,))
+            else:
+                # Concurrent OP_SWITCH (home) + OP_SWITCH (isolated)
+                mux_r1.send_credit(21, 65536)
+                mux_r1.send(OP_SWITCH, 20, {"window_id": target_home, "cols": 80, "rows": 24, "isolate": False})
+                mux_r1.send(OP_SWITCH, 21, {"window_id": target_iso, "cols": 80, "rows": 24, "isolate": True})
+                om, dm = collect_concurrent_paints(mux_r1, [20, 21], timeout=1.0)
+            iter_ms = (time.monotonic() - t_it) * 1000.0
+            if iter_ms > max_iter_ms:
+                max_iter_ms = iter_ms
+            if om[20].get("window_id") != target_home or want_home not in dm[20]:
+                fail(f"iter {i}: home paint mismatch (opened={om[20]!r})")
+            if om[21].get("window_id") != target_iso or want_iso not in dm[21]:
+                fail(f"iter {i}: isolated paint mismatch (opened={om[21]!r})")
+            if not dm[21].startswith(SYNC_START) or SYNC_END not in dm[21]:
+                fail(f"iter {i}: isolated paint missing sync markers")
+            if iter_ms >= 100.0:
+                fail(f"iter {i}: concurrent home+isolated switch stalled ({iter_ms:.1f}ms >= 100ms)")
+
+        # Verify r1_for active window stayed on r1_for_a (isolate never mutated curw).
+        r1_for_curw = tmux_cmd(tmux_bin, sock, "display-message", "-t", "r1_for", "-p", "#{window_id}").stdout.strip()
+        if r1_for_curw != r1_for_a:
+            fail(f"isolate:true mutated r1_for active window from {r1_for_a} to {r1_for_curw}")
+        mux_r1.close_stdin()
+        mux_r1.wait_exit(timeout=2.0)
+        tmux_cmd(tmux_bin, sock, "kill-session", "-t", "r1_host")
+        tmux_cmd(tmux_bin, sock, "kill-session", "-t", "r1_for")
+        passed(f"50x rapid alternating OP_OPEN/OP_CLOSE/OP_SWITCH (home + isolate:true) had 0 stalls (max={max_iter_ms:.1f}ms)")
+
+        # 17. Adaptive 60 Hz frame pacing:
+        #     (a) single-byte echo flushes immediately (< 5ms median, well below 16ms timer)
+        #     (b) 100-write rapid burst coalesces into dramatically fewer OP_DATA frames
+        #     (c) 40 rapid \e[?2026h...\e[?2026l TUI frames coalesce into dramatically fewer frames
+        w_echo = tmux_cmd(
+            tmux_bin, sock, "new-window", "-d", "-t", "s1", "-P", "-F", "#{window_id}",
+            "sh -c 'stty raw -echo; exec cat'"
+        ).stdout.strip()
+        burst_helper = tempfile.NamedTemporaryFile(
+            mode="w", prefix="hk-mux-burst-", suffix=".py", delete=False
+        )
+        burst_helper.write(
+            "import os, sys, time\n"
+            "for line in sys.stdin:\n"
+            "    cmd = line.strip()\n"
+            "    if cmd == 'burst':\n"
+            "        for i in range(100):\n"
+            "            os.write(1, f'BLINE_{i:03d}\\r\\n'.encode())\n"
+            "            time.sleep(0.0001)\n"
+            "        os.write(1, b'BURST_END_999\\r\\n')\n"
+            "    elif cmd == 'sync':\n"
+            "        for i in range(40):\n"
+            "            os.write(1, f'\\x1b[?2026h\\x1b[H\\x1b[2JSYNC_TUI_{i:02d}\\r\\n\\x1b[?2026l'.encode())\n"
+            "            time.sleep(0.0002)\n"
+            "        os.write(1, b'\\x1b[?2026h\\x1b[2;1HSYNC_END_888\\x1b[?2026l')\n"
+        )
+        burst_helper.close()
+        w_burst = tmux_cmd(
+            tmux_bin, sock, "new-window", "-d", "-t", "s1", "-P", "-F", "#{window_id}",
+            f"sh -c 'stty -echo; exec python3 -u {burst_helper.name}'"
+        ).stdout.strip()
+        time.sleep(0.25)
+
+        mux_pace = MuxConn(tmux_bin, sock)
+        muxes.append(mux_pace)
+        op, _, _ = mux_pace.recv_expect()
+        if op != OP_HELLO:
+            fail("expected OP_HELLO on mux_pace")
+
+        mux_pace.send(OP_OPEN, 30, {"window_id": w_echo, "cols": 80, "rows": 24, "isolate": True})
+        collect_initial_paint(mux_pace, 30)
+
+        # (a) Single-byte echo latency probes (after > 25ms idle each so immediate path triggers).
+        echo_latencies = []
+        for ch in (b"A", b"B", b"C", b"D", b"E"):
+            time.sleep(0.03)
+            t_e = time.monotonic()
+            mux_pace.send(OP_DATA, 30, ch)
+            wait_for_data_substring(mux_pace, 30, ch, timeout=1.0)
+            echo_latencies.append((time.monotonic() - t_e) * 1000.0)
+        echo_latencies.sort()
+        median_echo_ms = echo_latencies[len(echo_latencies) // 2]
+        if median_echo_ms >= 5.0:
+            fail(f"interactive single-byte echo was delayed (median={median_echo_ms:.2f}ms, all={echo_latencies})")
+        passed(f"adaptive pacing immediate echo path median={median_echo_ms:.2f}ms (all={[round(x, 2) for x in echo_latencies]})")
+
+        # (b) 100-write burst coalescing.
+        mux_pace.send(OP_OPEN, 31, {"window_id": w_burst, "cols": 80, "rows": 24, "isolate": True, "initial_credit": 262144})
+        collect_initial_paint(mux_pace, 31)
+        time.sleep(0.05)
+        mux_pace.send(OP_DATA, 31, b"burst\n")
+        burst_buf = bytearray()
+        burst_frames = 0
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            item = mux_pace.recv(timeout=max(0.05, deadline - time.monotonic()))
+            if item is None:
+                continue
+            if item == "EOF":
+                fail("unexpected EOF during burst coalescing test")
+            op_b, sid_b, pl_b = item
+            if sid_b == 31 and op_b == OP_DATA_OUT:
+                burst_frames += 1
+                burst_buf.extend(pl_b)
+                if b"BURST_END_999" in burst_buf:
+                    break
+        if b"BURST_END_999" not in burst_buf or b"BLINE_099" not in burst_buf:
+            fail(f"100-write burst test did not receive all expected output (got {len(burst_buf)} bytes)")
+        if burst_frames > 20:
+            fail(f"100-write burst failed to coalesce (got {burst_frames} OP_DATA frames, expected <= 20)")
+
+        # (c) Rapid \e[?2026h...\e[?2026l synchronized TUI frames coalescing.
+        time.sleep(0.05)
+        mux_pace.send(OP_DATA, 31, b"sync\n")
+        sync_buf = bytearray()
+        sync_frames = 0
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            item = mux_pace.recv(timeout=max(0.05, deadline - time.monotonic()))
+            if item is None:
+                continue
+            if item == "EOF":
+                fail("unexpected EOF during sync TUI coalescing test")
+            op_s, sid_s, pl_s = item
+            if sid_s == 31 and op_s == OP_DATA_OUT:
+                sync_frames += 1
+                sync_buf.extend(pl_s)
+                if b"SYNC_END_888" in sync_buf:
+                    break
+        if b"SYNC_END_888" not in sync_buf:
+            fail(f"synchronized TUI coalescing test did not receive SYNC_END_888 (got {len(sync_buf)} bytes)")
+        if sync_frames > 10:
+            fail(f"40 rapid sync TUI frames failed to coalesce (got {sync_frames} OP_DATA frames, expected <= 10)")
+
+        mux_pace.close_stdin()
+        mux_pace.wait_exit(timeout=2.0)
+        tmux_cmd(tmux_bin, sock, "kill-window", "-t", w_echo)
+        tmux_cmd(tmux_bin, sock, "kill-window", "-t", w_burst)
+        os.unlink(burst_helper.name)
+        passed(
+            f"adaptive 60 Hz pacing coalesced 100-write burst -> {burst_frames} frames "
+            f"and 40 sync TUI frames -> {sync_frames} frames"
+        )
+
+        # 18. Status-off multi-pane board emits zero spurious status/redraw frames on idle isolated streams.
+        tmux_cmd(tmux_bin, sock, "new-session", "-d", "-s", "board4", "-x", "80", "-y", "24", "exec sleep 60")
+        tmux_cmd(tmux_bin, sock, "set-option", "-t", "board4", "status", "off")
+        tmux_cmd(tmux_bin, sock, "set-option", "-t", "board4", "status-interval", "1")
+        bw = [tmux_cmd(tmux_bin, sock, "display-message", "-t", "board4", "-p", "#{window_id}").stdout.strip()]
+        for _ in range(3):
+            bw.append(
+                tmux_cmd(
+                    tmux_bin, sock, "new-window", "-d", "-t", "board4", "-P", "-F", "#{window_id}",
+                    "exec sleep 60"
+                ).stdout.strip()
+            )
+        mux_b = MuxConn(tmux_bin, sock)
+        muxes.append(mux_b)
+        mux_b.recv_expect()
+        for idx, wid_b in enumerate(bw, start=40):
+            mux_b.send(OP_OPEN, idx, {"window_id": wid_b, "cols": 80, "rows": 24, "isolate": True})
+        collect_concurrent_paints(mux_b, [40, 41, 42, 43], timeout=3.0)
+        # Drain any immediate settle frames, then trigger session window switches & status refreshes.
+        time.sleep(0.05)
+        while mux_b.recv(timeout=0.01) is not None:
+            pass
+        tmux_cmd(tmux_bin, sock, "select-window", "-t", bw[1])
+        tmux_cmd(tmux_bin, sock, "select-window", "-t", bw[2])
+        tmux_cmd(tmux_bin, sock, "refresh-client", "-S")
+        spurious = []
+        deadline = time.monotonic() + 0.25
+        while time.monotonic() < deadline:
+            item = mux_b.recv(timeout=max(0.01, deadline - time.monotonic()))
+            if item is None or item == "EOF":
+                break
+            op_sp, sid_sp, pl_sp = item
+            if op_sp == OP_DATA_OUT:
+                spurious.append((sid_sp, len(pl_sp)))
+        if spurious:
+            fail(f"idle status-off isolated board streams emitted spurious OP_DATA frames: {spurious!r}")
+        mux_b.close_stdin()
+        mux_b.wait_exit(timeout=2.0)
+        tmux_cmd(tmux_bin, sock, "kill-session", "-t", "board4")
+        passed("status-off 4-pane isolated board emitted 0 spurious redraw/status frames")
+
+        # 19. kill-server while stream-mux is attached exits < 1s, delivers OP_CLOSED, and stops server.
         tmux_cmd(tmux_bin, kill_sock, "new-session", "-d", "-s", "ks", "-x", "80", "-y", "24", "exec sleep 60")
         wk = tmux_cmd(tmux_bin, kill_sock, "display-message", "-t", "ks", "-p", "#{window_id}").stdout.strip()
 

@@ -2741,7 +2741,8 @@ server_client_check_redraw(struct client *c)
 		else
 			log_debug("%s: redraw deferred (blocked)", c->name);
 		if (!((c->flags & CLIENT_STREAM_MUX) &&
-		    (tty->flags & TTY_BLOCK))) {
+		    ((tty->flags & TTY_BLOCK) ||
+		     stream_mux_flush_pending(c)))) {
 			if (!evtimer_initialized(&ev))
 				evtimer_set(&ev, server_client_redraw_timer,
 				    NULL);

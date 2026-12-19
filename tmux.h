@@ -2399,6 +2399,12 @@ struct client {
 	uint32_t		 mux_credit;
 	int			 mux_need_initial_paint;
 	int			 mux_pending_flush;
+	int			 mux_output_paused;
+	int			 mux_saw_sync_end;
+	uint64_t		 mux_last_flush_ms;
+	uint64_t		 mux_hold_since_ms;
+	uint64_t		 mux_flush_deadline_ms;
+	struct event		 mux_flush_timer;
 	struct window		*mux_pinned_window;
 	RB_ENTRY(client)	 mux_entry;
 
@@ -3408,6 +3414,8 @@ void	 stream_mux_client_lost(struct client *);
 void	 stream_mux_close_client(struct client *, int, const char *);
 void	 stream_mux_window_killed(struct window *);
 void	 stream_mux_schedule_flush(struct client *);
+void	 stream_mux_sync_ended(struct client *);
+int	 stream_mux_flush_pending(struct client *);
 void	 stream_mux_flush_all(void);
 
 /* server-fn.c */
